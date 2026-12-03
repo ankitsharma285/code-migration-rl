@@ -65,6 +65,7 @@ DEFAULTS = {
     "turns": 3,                           # 1 = single-turn (the control run)
     "feedback_prompt": True,              # turn 1 shows the legacy code's errors on the visible inputs
     "turn_penalty": 0.0,                  # subtracted per extra turn from a passing episode (reward pilot)
+    "scale_by_std": True,                 # divide advantages by the group std (False: mean-centred only)
     "micro_tokens": 16384,                # token budget per micro-batch (rows x longest row)
     "micro_rows": 8,
     "logit_chunk": 1024,                  # LM-head positions per chunk (memory); 0 = off
@@ -125,7 +126,7 @@ class Trainer:
         eps = self.episodes(items, G, cfg["temperature"], cfg["seed"] * 100_000 + self.step, timing=t)
         passed = torch.tensor([e.reward == 1.0 for e in eps], dtype=torch.float)
         rewards = torch.tensor([e.reward - cfg["turn_penalty"] * (e.turns - 1) * (e.reward == 1.0) for e in eps])
-        adv = group_advantages(rewards, G)
+        adv = group_advantages(rewards, G, scale_by_std=cfg["scale_by_std"])
 
         keep = list(range(len(eps)))
         if cfg["drop_uniform_groups"]:
