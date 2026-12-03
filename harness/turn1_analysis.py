@@ -59,6 +59,7 @@ def arm_stats(runs, legacy):
     loaded = [load_turn1(r) for r in runs]
     common = set.intersection(*(set(l) for l in loaded))
     per_task, unchanged, sims, reasons, n_all, errs = {}, 0, [], Counter(), 0, Counter()
+    attrs, left_names = Counter(), Counter()
     for t in common:
         per_task[t] = {k: statistics.mean(pass_at_k(len(l[t]), sum(x[0] for x in l[t]), k) for l in loaded)
                        for k in KS}
@@ -69,6 +70,13 @@ def arm_stats(runs, legacy):
                 reasons[reason] += 1
                 if reason in ("crash", "warning"):
                     errs[f"{reason}: {_kind(detail)}"] += 1
+                attr = _missing_attr(detail) if reason == "crash" else None
+                if attr:
+                    # left over = the removed name is still used exactly where the legacy code used it
+                    left = (f".{attr}" in legacy[t] or f"np.{attr}" in legacy[t]) and f".{attr}" in code
+                    attrs["left over from legacy" if left else "new (introduced by the model)"] += 1
+                    if left:
+                        left_names[attr] += 1
                 c = _norm(code)
                 if c is not None and c == leg:
                     unchanged += 1
@@ -76,10 +84,19 @@ def arm_stats(runs, legacy):
                     sims.append(difflib.SequenceMatcher(None, leg.splitlines(), c.splitlines()).ratio())
     return per_task, {"samples": n_all, "unchanged_legacy": unchanged / max(n_all, 1),
                       "median_similarity": statistics.median(sims) if sims else float("nan"),
-                      "reasons": dict(reasons.most_common()), "errors": errs}
+                      "reasons": dict(reasons.most_common()), "errors": errs,
+                      "attrs": attrs, "left_names": left_names}
 
 
 _EXC = __import__("re").compile(r"\b([A-Z][A-Za-z]*(?:Error|Warning|Exception))\b")
+
+
+_ATTR = __import__("re").compile(r"has no attribute '([A-Za-z_][A-Za-z0-9_]*)'")
+
+
+def _missing_attr(detail):
+    m = _ATTR.search(detail)
+    return m.group(1) if m else None
 
 
 def _kind(detail):
@@ -126,6 +143,14 @@ def main():
     for label, b in behav.items():
         n = b["samples"] or 1
         lines.append(f"- **{label}:** " + ", ".join(f"{k} {100 * c / n:.1f}%" for k, c in b["errors"].most_common(6)))
+    lines += ["", "## Missing-attribute crashes: removed API left in place, or a new mistake?", "",
+              "| Arm | AttributeError crashes (% of first attempts) | left over from legacy | new | most common left-over names |",
+              "|---|---|---|---|---|"]
+    for label, b in behav.items():
+        n, tot = b["samples"] or 1, sum(b["attrs"].values())
+        left = b["attrs"]["left over from legacy"]
+        names = ", ".join(f"`{k}` {c}" for k, c in b["left_names"].most_common(5))
+        lines.append(f"| {label} | {100 * tot / n:.1f}% | {100 * left / n:.1f}% | {100 * (tot - left) / n:.1f}% | {names} |")
     if a.compare:
         lines += ["", "## Paired differences (A - B, points, 95% bootstrap over tasks)", "",
                   "| A | B | tasks | pass@1 | pass@8 |", "|---|---|---|---|---|"]
