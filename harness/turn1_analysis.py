@@ -1,0 +1,133 @@
+"""Is first-attempt ability LOST or DEFERRED after multi-turn RL? Zero-GPU analysis of stored eval runs.
+
+  python -m harness.turn1_analysis --split heldout_id \
+      base=base_fb_heldout_id \
+      single=st_s1_fb_heldout_id,st_s2_fb_heldout_id \
+      multi=s1_ck00150_mt3_heldout_id,s2_ck00150_mt3_heldout_id \
+      penalty=tp_ck00150_mt3_heldout_id,tp2_ck00150_mt3_heldout_id \
+      --compare multi:single penalty:single multi:penalty --out results/research/turn1_heldout_id.md
+
+Each arm is label=run[,run...] under --root (seeds pooled as per-task means). For every arm, using ONLY each
+episode's first attempt (the same prompt in single-turn and multi-turn evaluation, scored on hidden inputs):
+
+1. turn-1 pass@k for k = 1, 2, 4, 8 (Chen et al. estimator per task, averaged over tasks). If the multi-turn
+   policy's pass@1 is far below the single-turn policy's but pass@8 is close, correct first attempts are still
+   in its distribution, just sampled less often: deferred, not lost.
+2. what the first attempts look like: the share that return the legacy code unchanged (AST-equal), the median
+   line-level similarity to the legacy code, and the failure reasons. Small, partial edits on turn 1 are the
+   signature of effort pushed to later turns.
+3. paired differences A - B (--compare A:B) for pass@1 and pass@8 with a 95% bootstrap over tasks.
+"""
+import argparse
+import ast
+import difflib
+import json
+import random
+import statistics
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from env.reward import extract_code
+from harness.compare_runs import pass_at_k
+from harness.evaluate import load_tasks
+
+KS = (1, 2, 4, 8)
+
+
+def _norm(code):
+    try:
+        return ast.unparse(ast.parse(code))
+    except (SyntaxError, ValueError):
+        return None
+
+
+def load_turn1(run_dir):
+    """task_id -> list of (passed, first-attempt code)"""
+    out = defaultdict(list)
+    for line in open(Path(run_dir, "trajectories.jsonl")):
+        e = json.loads(line)
+        if not e["steps"]:
+            continue
+        s = e["steps"][0]
+        out[e["task_id"]].append((s["reason"] == "pass", extract_code(s["action"] or "") or "", s["reason"]))
+    return out
+
+
+def arm_stats(runs, legacy):
+    """Per task: pass@k pooled over runs (mean of each run's estimate) + behavior counts over all samples."""
+    loaded = [load_turn1(r) for r in runs]
+    common = set.intersection(*(set(l) for l in loaded))
+    per_task, unchanged, sims, reasons, n_all = {}, 0, [], Counter(), 0
+    for t in common:
+        per_task[t] = {k: statistics.mean(pass_at_k(len(l[t]), sum(p for p, _, _ in l[t]), k) for l in loaded)
+                       for k in KS}
+        leg = _norm(legacy[t])
+        for l in loaded:
+            for passed, code, reason in l[t]:
+                n_all += 1
+                reasons[reason] += 1
+                c = _norm(code)
+                if c is not None and c == leg:
+                    unchanged += 1
+                if c is not None and leg is not None:
+                    sims.append(difflib.SequenceMatcher(None, leg.splitlines(), c.splitlines()).ratio())
+    return per_task, {"samples": n_all, "unchanged_legacy": unchanged / max(n_all, 1),
+                      "median_similarity": statistics.median(sims) if sims else float("nan"),
+                      "reasons": dict(reasons.most_common())}
+
+
+def bootstrap(diffs, draws=10000, seed=0):
+    rng = random.Random(seed)
+    n = len(diffs)
+    means = sorted(sum(rng.choice(diffs) for _ in range(n)) / n for _ in range(draws))
+    return means[int(0.025 * draws)], means[int(0.975 * draws)]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--split", required=True)
+    ap.add_argument("--root", default="results/final")
+    ap.add_argument("--compare", nargs="*", default=[], help="A:B label pairs")
+    ap.add_argument("--out")
+    ap.add_argument("arms", nargs="+")
+    a = ap.parse_args()
+    legacy = {t["id"]: t["legacy"] for t in load_tasks(a.split)}
+    arms, behav = {}, {}
+    for arm in a.arms:
+        label, runs = arm.split("=", 1)
+        arms[label], behav[label] = arm_stats([f"{a.root}/{r}" for r in runs.split(",")], legacy)
+    lines = [f"# First-attempt analysis: {a.split}", "", "## Turn-1 pass@k (hidden inputs, seeds pooled)", "",
+             "| Arm | tasks | " + " | ".join(f"pass@{k}" for k in KS) + " |", "|---|---" + "|---" * len(KS) + "|"]
+    for label, pt in arms.items():
+        lines.append(f"| {label} | {len(pt)} | " + " | ".join(
+            f"{100 * statistics.mean(v[k] for v in pt.values()):.1f}%" for k in KS) + " |")
+    lines += ["", "## What the first attempts look like", "",
+              "| Arm | samples | legacy returned unchanged | median similarity to legacy | top failure reasons |",
+              "|---|---|---|---|---|"]
+    for label, b in behav.items():
+        fails = {r: c for r, c in b["reasons"].items() if r != "pass"}
+        nf = sum(fails.values()) or 1
+        top = ", ".join(f"{r} {100 * c / nf:.0f}%" for r, c in list(fails.items())[:3])
+        lines.append(f"| {label} | {b['samples']} | {100 * b['unchanged_legacy']:.1f}% | "
+                     f"{b['median_similarity']:.2f} | {top} |")
+    if a.compare:
+        lines += ["", "## Paired differences (A - B, points, 95% bootstrap over tasks)", "",
+                  "| A | B | tasks | pass@1 | pass@8 |", "|---|---|---|---|---|"]
+        for pair in a.compare:
+            x, y = pair.split(":")
+            common = sorted(set(arms[x]) & set(arms[y]))
+            cells = []
+            for k in (1, 8):
+                d = [arms[x][t][k] - arms[y][t][k] for t in common]
+                lo, hi = bootstrap(d)
+                cells.append(f"{100 * statistics.mean(d):+.1f} [{100 * lo:+.1f}, {100 * hi:+.1f}]")
+            lines.append(f"| {x} | {y} | {len(common)} | {cells[0]} | {cells[1]} |")
+    text = "\n".join(lines) + "\n"
+    print(text)
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(text)
+
+
+if __name__ == "__main__":
+    main()

@@ -32,9 +32,17 @@ def _show(value, limit=600):
     return s if len(s) <= limit else s[:limit] + " ...(truncated)"
 
 
-def build(task, visible_inputs, visible_outputs, feedback=None):
+# Elicitation probe (research follow-up): states the attempt budget, which training prompts never do. If a
+# multi-turn-trained policy's first-attempt accuracy recovers with this note, the drop was a learned default
+# (effort deferred to later turns), not lost ability.
+BUDGET_NOTE = ("\n\nYou get exactly one attempt: your reply is final, and no test results or second chance "
+               "will follow. Make sure every change needed is in this reply.")
+
+
+def build(task, visible_inputs, visible_outputs, feedback=None, note=None):
     """visible_outputs: serialized legacy results for visible_inputs (from compute_references).
-    feedback: optional env/feedback.py text for the legacy code, appended after the task."""
+    feedback: optional env/feedback.py text for the legacy code, appended after the task.
+    note: optional extra instruction appended last (BUDGET_NOTE for the elicitation probe)."""
     ex = []
     for i, (inp, out) in enumerate(zip(visible_inputs, visible_outputs), 1):
         ex.append(f"Example {i}\n  arguments: {_show(inp)}\n  returns: {_show(out)}")
@@ -43,6 +51,8 @@ def build(task, visible_inputs, visible_outputs, feedback=None):
     user = TEMPLATE.format(legacy=task["legacy"].strip(), entry=task["entry"], examples=examples)
     if feedback is not None:
         user += FEEDBACK_TEMPLATE.format(feedback=feedback)
+    if note:
+        user += note
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
 
 

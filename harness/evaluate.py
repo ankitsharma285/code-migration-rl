@@ -171,8 +171,11 @@ def run(args):
         with ThreadPoolExecutor(workers) as pool:
             fb = dict(zip([x["id"] for x in tasks], pool.map(
                 lambda x: feedback(x, x["legacy"], vis[x["id"]], refs[x["id"]][:nv], limits)[0], tasks)))
-    prompts = {x["id"]: prompt_mod.with_fewshot(prompt_mod.build(x, vis[x["id"]], refs[x["id"]][:nv], fb.get(x["id"])),
-                                                x, args.fewshot)
+    if args.budget_note and args.turns > 1:
+        sys.exit("--budget-note states a one-attempt budget; it only makes sense with --turns 1")
+    note = prompt_mod.BUDGET_NOTE if args.budget_note else None
+    prompts = {x["id"]: prompt_mod.with_fewshot(
+                   prompt_mod.build(x, vis[x["id"]], refs[x["id"]][:nv], fb.get(x["id"]), note=note), x, args.fewshot)
                for x in tasks}
     t["references_s"] = time.monotonic() - t0
 
@@ -189,7 +192,8 @@ def run(args):
             completions[e.task_id].append(e.steps[-1].action)
     else:
         policy = make_policy(args)
-        policy_name = policy.name + (f"+fewshot{args.fewshot}" if args.fewshot else "") + ("+feedback" if args.feedback else "")
+        policy_name = (policy.name + (f"+fewshot{args.fewshot}" if args.fewshot else "")
+                       + ("+feedback" if args.feedback else "") + ("+budget" if args.budget_note else ""))
         with ThreadPoolExecutor(args.gen_workers) as pool:
             gens = pool.map(lambda x: policy.sample(prompts[x["id"]], args.samples, x), tasks)
             completions = dict(zip([x["id"] for x in tasks], gens))
@@ -239,6 +243,22 @@ def finish(args, episodes, tasks, policy_name, record, out, t, extra=None):
     return metrics
 
 
+def mismatch_fn(task, sample_idx, tasks, first):
+    """Mismatched-feedback control: after a failed turn the policy is shown REAL environment feedback, but
+    for a DIFFERENT task (that task's legacy-code feedback): well-formed, plausible, and wrong for this code.
+    The donor is drawn deterministically per (task, sample, turn) from tasks whose migration types differ,
+    so the text never happens to describe this task's actual problem."""
+    import random
+    mine = set(task.get("types", []))
+    donors = [x for x in tasks if x["id"] != task["id"] and not (mine & set(x.get("types", [])))] or \
+             [x for x in tasks if x["id"] != task["id"]]
+
+    def shown_fn(k, fb):
+        rng = random.Random(f"{task['id']}|{sample_idx}|{k}")
+        return first[rng.choice(donors)["id"]]
+    return shown_fn
+
+
 def run_multiturn(args, tasks, seeds, vis, hid, refs, nv, limits, workers, record, out, t):
     """v2: automatic-execution episodes (env/episode.py). Re-scoring re-scores EVERY stored turn."""
     from env.episode import run_episode
@@ -266,16 +286,21 @@ def run_multiturn(args, tasks, seeds, vis, hid, refs, nv, limits, workers, recor
         max_turns = max((e.info.get("max_turns", len(e.steps)) for e in episodes), default=1)
     else:
         policy = make_policy(args)
-        policy_name = policy.name + f"+mt{args.turns}" + ("+placebo" if args.placebo else "")
+        policy_name = (policy.name + f"+mt{args.turns}" + ("+placebo" if args.placebo else "")
+                       + ("+mismatch" if args.mismatch else ""))
+        if args.placebo and args.mismatch:
+            sys.exit("--placebo and --mismatch are alternative controls; pick one")
         set_max_concurrent(workers)                 # many episodes at once; cap the sandbox processes
         from env.feedback import feedback
         with ThreadPoolExecutor(workers) as pool:          # turn-1 feedback on the legacy code, once per task
             first = dict(zip([x["id"] for x in tasks], pool.map(
                 lambda x: feedback(x, x["legacy"], vis[x["id"]], refs[x["id"]][:nv], limits)[0], tasks)))
         jobs = [(x, i) for x in tasks for i in range(args.samples)]
+        shown = (lambda j: mismatch_fn(j[0], j[1], tasks, first)) if args.mismatch else (lambda j: None)
         run = lambda j: run_episode(j[0], lambda m: policy_generate(policy, m, j[0]), vis[j[0]["id"]],
                                     refs[j[0]["id"]][:nv], hid[j[0]["id"]], refs[j[0]["id"]][nv:],
-                                    args.turns, limits, first_feedback=first[j[0]["id"]], placebo=args.placebo)
+                                    args.turns, limits, first_feedback=first[j[0]["id"]], placebo=args.placebo,
+                                    shown_fn=shown(j))
         with ThreadPoolExecutor(args.gen_workers) as pool:
             results = list(pool.map(run, jobs))
         set_max_concurrent(None)
@@ -295,6 +320,10 @@ def parser():
     p.add_argument("--samples", type=int, default=1)
     p.add_argument("--turns", type=int, default=1,
                    help=">1: multi-turn episodes with automatic execution feedback (v2; turn 1 includes it)")
+    p.add_argument("--mismatch", action="store_true",
+                   help="multi-turn control: later turns show real feedback from a DIFFERENT task (misleading)")
+    p.add_argument("--budget-note", action="store_true",
+                   help="single attempt only: tell the policy it has exactly one attempt (elicitation probe)")
     p.add_argument("--placebo", action="store_true",
                    help="multi-turn control: later turns say only that the code failed, not why")
     p.add_argument("--feedback", action="store_true",

@@ -52,9 +52,11 @@ class EpisodeResult:
 
 
 def run_episode(task, generate, vis, vis_refs, hid, hid_refs, max_turns=3, limits=None, score_every_turn=True,
-                first_feedback=None, placebo=False):
+                first_feedback=None, placebo=False, shown_fn=None):
     """generate(messages) -> completion text (one sample). Raises ContextFull when out of context.
-    first_feedback: the legacy code's feedback, if already computed (same for every sample of a task)."""
+    first_feedback: the legacy code's feedback, if already computed (same for every sample of a task).
+    shown_fn(k, fb) -> text: what the policy is SHOWN after turn k instead of the real feedback fb (the
+    mismatched-feedback control). Stopping still uses the REAL visible result, as with placebo."""
     first_fb = first_feedback if first_feedback is not None else feedback(task, task["legacy"], vis, vis_refs, limits)[0]
     messages = prompt_mod.build(task, vis, vis_refs, first_fb)
     res = EpisodeResult()
@@ -79,7 +81,7 @@ def run_episode(task, generate, vis, vis_refs, hid, hid_refs, max_turns=3, limit
         if code is None and len(res.turns) >= 2 and extract_code(res.turns[-2].completion) is None:
             res.stop = "no_code"
             break
-        shown = PLACEBO if placebo else fb
+        shown = PLACEBO if placebo else (shown_fn(k, fb) if shown_fn else fb)
         messages = messages + [{"role": "assistant", "content": completion},
                                {"role": "user", "content": FOLLOWUP.format(feedback=shown)}]
     else:
