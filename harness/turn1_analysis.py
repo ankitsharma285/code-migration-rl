@@ -49,7 +49,8 @@ def load_turn1(run_dir):
         if not e["steps"]:
             continue
         s = e["steps"][0]
-        out[e["task_id"]].append((s["reason"] == "pass", extract_code(s["action"] or "") or "", s["reason"]))
+        out[e["task_id"]].append((s["reason"] == "pass", extract_code(s["action"] or "") or "", s["reason"],
+                                  s.get("detail") or ""))
     return out
 
 
@@ -57,15 +58,17 @@ def arm_stats(runs, legacy):
     """Per task: pass@k pooled over runs (mean of each run's estimate) + behavior counts over all samples."""
     loaded = [load_turn1(r) for r in runs]
     common = set.intersection(*(set(l) for l in loaded))
-    per_task, unchanged, sims, reasons, n_all = {}, 0, [], Counter(), 0
+    per_task, unchanged, sims, reasons, n_all, errs = {}, 0, [], Counter(), 0, Counter()
     for t in common:
-        per_task[t] = {k: statistics.mean(pass_at_k(len(l[t]), sum(p for p, _, _ in l[t]), k) for l in loaded)
+        per_task[t] = {k: statistics.mean(pass_at_k(len(l[t]), sum(x[0] for x in l[t]), k) for l in loaded)
                        for k in KS}
         leg = _norm(legacy[t])
         for l in loaded:
-            for passed, code, reason in l[t]:
+            for passed, code, reason, detail in l[t]:
                 n_all += 1
                 reasons[reason] += 1
+                if reason in ("crash", "warning"):
+                    errs[f"{reason}: {_kind(detail)}"] += 1
                 c = _norm(code)
                 if c is not None and c == leg:
                     unchanged += 1
@@ -73,7 +76,16 @@ def arm_stats(runs, legacy):
                     sims.append(difflib.SequenceMatcher(None, leg.splitlines(), c.splitlines()).ratio())
     return per_task, {"samples": n_all, "unchanged_legacy": unchanged / max(n_all, 1),
                       "median_similarity": statistics.median(sims) if sims else float("nan"),
-                      "reasons": dict(reasons.most_common())}
+                      "reasons": dict(reasons.most_common()), "errors": errs}
+
+
+_EXC = __import__("re").compile(r"\b([A-Z][A-Za-z]*(?:Error|Warning|Exception))\b")
+
+
+def _kind(detail):
+    """Exception or warning class named in a reward detail string, e.g. 'AttributeError' or 'FutureWarning'."""
+    m = _EXC.search(detail)
+    return m.group(1) if m else "other"
 
 
 def bootstrap(diffs, draws=10000, seed=0):
@@ -110,6 +122,10 @@ def main():
         top = ", ".join(f"{r} {100 * c / nf:.0f}%" for r, c in list(fails.items())[:3])
         lines.append(f"| {label} | {b['samples']} | {100 * b['unchanged_legacy']:.1f}% | "
                      f"{b['median_similarity']:.2f} | {top} |")
+    lines += ["", "## First-attempt failures by exception / warning class (share of all first attempts)", ""]
+    for label, b in behav.items():
+        n = b["samples"] or 1
+        lines.append(f"- **{label}:** " + ", ".join(f"{k} {100 * c / n:.1f}%" for k, c in b["errors"].most_common(6)))
     if a.compare:
         lines += ["", "## Paired differences (A - B, points, 95% bootstrap over tasks)", "",
                   "| A | B | tasks | pass@1 | pass@8 |", "|---|---|---|---|---|"]
