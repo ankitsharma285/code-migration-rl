@@ -50,7 +50,7 @@ def load_turn1(run_dir):
             continue
         s = e["steps"][0]
         out[e["task_id"]].append((s["reason"] == "pass", extract_code(s["action"] or "") or "", s["reason"],
-                                  s.get("detail") or ""))
+                                  s.get("detail") or "", _shown(s.get("prompt") or [])))
     return out
 
 
@@ -59,19 +59,26 @@ def arm_stats(runs, legacy):
     loaded = [load_turn1(r) for r in runs]
     common = set.intersection(*(set(l) for l in loaded))
     per_task, unchanged, sims, reasons, n_all, errs = {}, 0, [], Counter(), 0, Counter()
-    attrs, left_names = Counter(), Counter()
+    attrs, left_names, seen, other_attr, attr_shown = Counter(), Counter(), Counter(), Counter(), Counter()
     for t in common:
         per_task[t] = {k: statistics.mean(pass_at_k(len(l[t]), sum(x[0] for x in l[t]), k) for l in loaded)
                        for k in KS}
         leg = _norm(legacy[t])
         for l in loaded:
-            for passed, code, reason, detail in l[t]:
+            for passed, code, reason, detail, shown in l[t]:
                 n_all += 1
                 reasons[reason] += 1
                 if reason in ("crash", "warning"):
                     errs[f"{reason}: {_kind(detail)}"] += 1
+                if reason in ("crash", "warning"):
+                    msg = _message(detail)
+                    seen["error already shown in the prompt" if msg and msg in shown else "error NOT shown in the prompt"] += 1
+                if reason == "crash" and _kind(detail) == "AttributeError" and not _missing_attr(detail):
+                    other_attr[_message(detail)[:90]] += 1
                 attr = _missing_attr(detail) if reason == "crash" else None
                 if attr:
+                    attr_shown[f"left-over name {'IS' if attr in shown else 'is NOT'} in the shown feedback"] += \
+                        int((f".{attr}" in legacy[t] or f"np.{attr}" in legacy[t]) and f".{attr}" in code)
                     # left over = the removed name is still used exactly where the legacy code used it
                     left = (f".{attr}" in legacy[t] or f"np.{attr}" in legacy[t]) and f".{attr}" in code
                     attrs["left over from legacy" if left else "new (introduced by the model)"] += 1
@@ -85,13 +92,28 @@ def arm_stats(runs, legacy):
     return per_task, {"samples": n_all, "unchanged_legacy": unchanged / max(n_all, 1),
                       "median_similarity": statistics.median(sims) if sims else float("nan"),
                       "reasons": dict(reasons.most_common()), "errors": errs,
-                      "attrs": attrs, "left_names": left_names}
+                      "attrs": attrs, "left_names": left_names, "seen": seen, "other_attr": other_attr,
+                      "attr_shown": attr_shown}
 
 
 _EXC = __import__("re").compile(r"\b([A-Z][A-Za-z]*(?:Error|Warning|Exception))\b")
 
 
 _ATTR = __import__("re").compile(r"has no attribute '([A-Za-z_][A-Za-z0-9_]*)'")
+
+
+def _shown(messages):
+    """The legacy-code feedback block shown in the turn-1 prompt ('' if the prompt had none)."""
+    user = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
+    key = "with the examples above gives:\n```text\n"
+    i = user.find(key)
+    return user[i + len(key):user.find("\n```", i + len(key))] if i >= 0 else ""
+
+
+def _message(detail):
+    """'AttributeError: ...' / 'FutureWarning: ...' line of a reward detail, first 70 chars ('' if none)."""
+    m = _EXC.search(detail)
+    return detail[m.start():m.start() + 70].split("\n")[0] if m else ""
 
 
 def _missing_attr(detail):
@@ -151,6 +173,22 @@ def main():
         left = b["attrs"]["left over from legacy"]
         names = ", ".join(f"`{k}` {c}" for k, c in b["left_names"].most_common(5))
         lines.append(f"| {label} | {100 * tot / n:.1f}% | {100 * left / n:.1f}% | {100 * (tot - left) / n:.1f}% | {names} |")
+    lines += ["", "## Does the first attempt leave a problem the prompt had already shown?", "",
+              "The turn-1 prompt shows what the LEGACY code does on the new stack, which is usually only the FIRST error "
+              "(execution stops there). A failure whose error was already shown is a problem the model saw and did not "
+              "fix; one NOT shown is a problem it would only learn about from the next turn's feedback.", "",
+              "| Arm | failed first attempts (crash/warning, % of all) | already shown | not shown | left-over removed name shown / not shown |",
+              "|---|---|---|---|---|"]
+    for label, b in behav.items():
+        n = b["samples"] or 1
+        sh, ns = b["seen"]["error already shown in the prompt"], b["seen"]["error NOT shown in the prompt"]
+        a_s = b["attr_shown"]["left-over name IS in the shown feedback"]
+        a_n = b["attr_shown"]["left-over name is NOT in the shown feedback"]
+        lines.append(f"| {label} | {100 * (sh + ns) / n:.1f}% | {100 * sh / n:.1f}% | {100 * ns / n:.1f}% | {a_s} / {a_n} |")
+    lines += ["", "Other AttributeError crashes (not a missing attribute), most common messages:"]
+    for label, b in behav.items():
+        top = "; ".join(f"`{k}` ({c})" for k, c in b["other_attr"].most_common(3))
+        lines.append(f"- **{label}:** {top or 'none'}")
     if a.compare:
         lines += ["", "## Paired differences (A - B, points, 95% bootstrap over tasks)", "",
                   "| A | B | tasks | pass@1 | pass@8 |", "|---|---|---|---|---|"]
