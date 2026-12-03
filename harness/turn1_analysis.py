@@ -54,6 +54,17 @@ def load_turn1(run_dir):
     return out
 
 
+SHOWN = {}     # task_id -> legacy-code feedback shown at turn 1 (filled from every loaded run)
+
+
+def collect_shown(run_dirs):
+    for r in run_dirs:
+        for t, samples in load_turn1(r).items():
+            for x in samples:
+                if x[4] and t not in SHOWN:
+                    SHOWN[t] = x[4]
+
+
 def arm_stats(runs, legacy):
     """Per task: pass@k pooled over runs (mean of each run's estimate) + behavior counts over all samples."""
     loaded = [load_turn1(r) for r in runs]
@@ -66,6 +77,7 @@ def arm_stats(runs, legacy):
         leg = _norm(legacy[t])
         for l in loaded:
             for passed, code, reason, detail, shown in l[t]:
+                shown = shown or SHOWN.get(t, "")
                 n_all += 1
                 reasons[reason] += 1
                 if reason in ("crash", "warning"):
@@ -99,7 +111,8 @@ def arm_stats(runs, legacy):
 _EXC = __import__("re").compile(r"\b([A-Z][A-Za-z]*(?:Error|Warning|Exception))\b")
 
 
-_ATTR = __import__("re").compile(r"has no attribute '([A-Za-z_][A-Za-z0-9_]*)'")
+_ATTR = __import__("re").compile(r"has no attribute '([A-Za-z_][A-Za-z0-9_]*)'"
+                                  r"|`(?:np\.)?([A-Za-z_][A-Za-z0-9_]*)` was removed")
 
 
 def _shown(messages):
@@ -118,7 +131,7 @@ def _message(detail):
 
 def _missing_attr(detail):
     m = _ATTR.search(detail)
-    return m.group(1) if m else None
+    return (m.group(1) or m.group(2)) if m else None
 
 
 def _kind(detail):
@@ -144,6 +157,7 @@ def main():
     a = ap.parse_args()
     legacy = {t["id"]: t["legacy"] for t in load_tasks(a.split)}
     arms, behav = {}, {}
+    collect_shown([f"{a.root}/{r}" for arm in a.arms for r in arm.split("=", 1)[1].split(",")])
     for arm in a.arms:
         label, runs = arm.split("=", 1)
         arms[label], behav[label] = arm_stats([f"{a.root}/{r}" for r in runs.split(",")], legacy)
@@ -165,7 +179,7 @@ def main():
     for label, b in behav.items():
         n = b["samples"] or 1
         lines.append(f"- **{label}:** " + ", ".join(f"{k} {100 * c / n:.1f}%" for k, c in b["errors"].most_common(6)))
-    lines += ["", "## Missing-attribute crashes: removed API left in place, or a new mistake?", "",
+    lines += ["", "## Removed-API crashes ('has no attribute' or NumPy's 'was removed'): left in place, or a new mistake?", "",
               "| Arm | AttributeError crashes (% of first attempts) | left over from legacy | new | most common left-over names |",
               "|---|---|---|---|---|"]
     for label, b in behav.items():
