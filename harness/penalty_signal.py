@@ -14,6 +14,10 @@ Per run and step window this prints:
   penalty-only share of groups that are informative ONLY because of the penalty (all pass, different turns)
                = mixed_group_frac - mixed_pass_group_frac
   turns        mean turns per episode
+  diluted      share of the TRAINED groups that are penalty-only = penalty-only / (task-mixed + penalty-only).
+               Without std scaling these groups carry advantages of only +/- lambda/2, yet their tokens count
+               in the token-mean loss, so this is how much of each batch adds little but KL and denominator.
+  kl           mean KL to the reference model (as logged)
 """
 import json
 import sys
@@ -32,19 +36,25 @@ def rows(run):
 
 
 def main(runs):
-    print(f"{'run':28s} {'steps':>8s} {'pass':>6s} {'task-mixed':>11s} {'penalty-only':>13s} {'turns':>6s}")
+    print(f"{'run':34s} {'steps':>8s} {'pass':>6s} {'task-mixed':>11s} {'penalty-only':>13s} {'diluted':>8s} "
+          f"{'turns':>6s} {'kl':>7s}")
     for run in runs:
         rs = rows(run)
         cfg_path = Path(run) / "config.json"
-        lam = json.load(open(cfg_path)).get("turn_penalty", "?") if cfg_path.exists() else "?"
+        cfg = json.load(open(cfg_path)) if cfg_path.exists() else {}
+        lam = cfg.get("turn_penalty", "?")
+        tag = f" (λ={lam}{'' if cfg.get('scale_by_std', True) else ', no std'})"
         for lo, hi in WINDOWS:
             w = [r for r in rs if lo <= r["step"] <= hi]
             if not w:
                 continue
             m = lambda k: sum(r[k] for r in w) / len(w)
             pen = sum(r["mixed_group_frac"] - r["mixed_pass_group_frac"] for r in w) / len(w)
-            print(f"{Path(run).name + f' (λ={lam})':28s} {f'{lo}-{hi}':>8s} {m('pass_rate'):6.1%} "
-                  f"{m('mixed_pass_group_frac'):11.1%} {pen:13.1%} {m('turns_mean'):6.2f}")
+            tm = m("mixed_pass_group_frac")
+            dil = pen / (tm + pen) if tm + pen > 0 else 0.0
+            kl = sum(r.get("kl", 0.0) for r in w) / len(w)
+            print(f"{Path(run).name + tag:34s} {f'{lo}-{hi}':>8s} {m('pass_rate'):6.1%} "
+                  f"{tm:11.1%} {pen:13.1%} {dil:8.1%} {m('turns_mean'):6.2f} {kl:7.4f}")
 
 
 if __name__ == "__main__":
