@@ -77,6 +77,23 @@ def names(feedback):
     return {n for n in out if len(n) >= 3}
 
 
+CODE_ONLY = False
+
+
+def code_words(code):
+    """Identifiers in the code. With --code-only, comments and string literals are dropped first, so a reply
+    that only MENTIONS a name (e.g. '# ffill is deprecated') does not count as using it."""
+    if not CODE_ONLY:
+        return set(WORD.findall(code))
+    import io
+    import tokenize
+    try:
+        toks = tokenize.generate_tokens(io.StringIO(code).readline)
+        return {t.string for t in toks if t.type == tokenize.NAME}
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return set(WORD.findall(re.sub(r"#.*", "", code)))
+
+
 def same_ast(a, b):
     try:
         return ast.dump(ast.parse(a)) == ast.dump(ast.parse(b))
@@ -151,7 +168,7 @@ def turn_records(eps, donor, condition, vocab):
             if prev is None or new is None or d is None:
                 continue
             real = st[j - 1].get("tool_output", "")
-            prev_words, new_words = set(WORD.findall(prev)), set(WORD.findall(new))
+            prev_words, new_words = code_words(prev), code_words(new)
             donor_only = ((names(d) | vocab.get(d_id, set())) - vocab.get(e["task_id"], set())
                           - set(WORD.findall(own)) - set(WORD.findall(real)) - prev_words)
             real_api = {(m[0] or m[1]) for m in _ATTR.findall(real)} & prev_words
@@ -189,7 +206,11 @@ def main():
     ap.add_argument("--placebo", required=True)
     ap.add_argument("--mismatch", required=True)
     ap.add_argument("--out")
+    ap.add_argument("--code-only", action="store_true",
+                    help="ignore comments and string literals when looking for adopted names")
     args = ap.parse_args()
+    global CODE_ONLY
+    CODE_ONLY = args.code_only
 
     tasks = load_tasks(args.split)
     runs = {c: load_runs(args.root, getattr(args, c)) for c in ("real", "placebo", "mismatch")}
@@ -201,7 +222,8 @@ def main():
         if c == "mismatch":
             check = m
 
-    lines = [f"# Misled by content? {args.model} ({args.split}, seeds pooled)\n",
+    lines = [f"# Misled by content? {args.model} ({args.split}, seeds pooled"
+             f"{', comments and strings ignored' if CODE_ONLY else ''})\n",
              f"Sanity: reconstructed donor == text shown on {check:.1%} of mismatch follow-up turns"
              if check is not None else "Sanity: no mismatch follow-up turns found",
              "", "| condition | follow-up turns | adopt donor API | fix real error (n) | edit size | unchanged | pass |",
