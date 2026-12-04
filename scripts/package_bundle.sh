@@ -89,7 +89,8 @@ The paper's appendix has a reproducibility index: each table/figure -> command -
 Paths and the account name were replaced by <repo>, <home>, <user> in text files.
 EOF
 # leak check on the scrubbed result files (code.tar is the repository itself and is checked by prepublish_check.sh)
-left=$(grep -r -a -c -E "\b$USER\b|/lustre/" "$ROOT" --exclude=code.tar | awk -F: '{s+=$NF} END {print s+0}')
+# (grep exits 1 when nothing matches, i.e. when the scrub worked; `|| true` keeps pipefail from aborting)
+left=$( { grep -r -a -c -E "\b$USER\b|/lustre/" "$ROOT" --exclude=code.tar || true; } | awk -F: '{s+=$NF} END {print s+0}')
 ( cd "$ROOT" && find . -type f ! -name MANIFEST.sha256 | sort | xargs sha256sum > MANIFEST.sha256 )
 tar czf "$OUT" --owner=0 --group=0 --numeric-owner -C "$STAGE" "$NAME"
 sha256sum "$OUT" > "$OUT.sha256"
