@@ -22,14 +22,17 @@ fi
 # Threshold mechanism follow-up (std-normalised advantages make the penalty's size irrelevant):
 #   EXTRA_RUNS="tp0005_s1:mt_1p5b_tp0005 tp0005_s2:mt_1p5b_tp0005_s2 nostd_s1:mt_1p5b_tp005_nostd nostd_s2:mt_1p5b_tp005_nostd_s2" \
 #     bash scripts/research_queue.sh train
+# No-std controls (lambda 0 is the baseline the no-std lambda 0.05 runs must be compared with; 0.5 tests dose-response):
+#   EXTRA_RUNS="nostd0_s1:mt_1p5b_nostd nostd0_s2:mt_1p5b_nostd_s2 nostd05_s1:mt_1p5b_tp05_nostd nostd05_s2:mt_1p5b_tp05_nostd_s2" \
+#     bash scripts/research_queue.sh train
 
 # arm label -> model path. base = untrained; every trained arm uses its step-150 checkpoint.
 declare -A MODEL=( [base]=Qwen/Qwen2.5-Coder-1.5B-Instruct )
 for r in st_s1 st_s2 mt_s1 mt_s2 mt_s3 mt_tp_s1 mt_tp_s2 mt_tp_s3 tp005_s1 tp005_s2 tp02_s1 tp02_s2 \
-         tp0005_s1 tp0005_s2 nostd_s1 nostd_s2; do
+         tp0005_s1 tp0005_s2 nostd_s1 nostd_s2 nostd0_s1 nostd0_s2 nostd05_s1 nostd05_s2; do
   MODEL[$r]=results/$r/ckpt-00150
 done
-NEW="mt_s3 mt_tp_s3 tp005_s1 tp005_s2 tp02_s1 tp02_s2 tp0005_s1 tp0005_s2 nostd_s1 nostd_s2"     # need the standard 3-turn eval too
+NEW="mt_s3 mt_tp_s3 tp005_s1 tp005_s2 tp02_s1 tp02_s2 tp0005_s1 tp0005_s2 nostd_s1 nostd_s2 nostd0_s1 nostd0_s2 nostd05_s1 nostd05_s2"     # need the standard 3-turn eval too
 MAIN="base st_s1 st_s2 mt_s1 mt_s2 mt_s3 mt_tp_s1 mt_tp_s2 mt_tp_s3"   # get the mismatched-feedback control
 
 mkdir -p results/research

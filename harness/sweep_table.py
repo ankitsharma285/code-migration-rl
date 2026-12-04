@@ -34,8 +34,13 @@ ARMS = [
      ["research/tp02_s1_nofb", "research/tp02_s2_nofb"]),
 ]
 # not on the lambda axis of the plot: same penalty as lambda=0.05, but advantages are only mean-centred
-EXTRA = [("lambda=0.05, no std", None, ["research/nostd_s1_mt3", "research/nostd_s2_mt3"],
-          ["research/nostd_s1_nofb", "research/nostd_s2_nofb"])]
+EXTRA = [("lambda=0, no std", None, ["research/nostd0_s1_mt3", "research/nostd0_s2_mt3"],
+          ["research/nostd0_s1_nofb", "research/nostd0_s2_nofb"]),
+         ("lambda=0.05, no std", None, ["research/nostd_s1_mt3", "research/nostd_s2_mt3"],
+          ["research/nostd_s1_nofb", "research/nostd_s2_nofb"]),
+         ("lambda=0.5, no std", None, ["research/nostd05_s1_mt3", "research/nostd05_s2_mt3"],
+          ["research/nostd05_s1_nofb", "research/nostd05_s2_nofb"])]
+REFS_EXTRA = [("lambda=0.05, no std", "lambda=0, no std"), ("lambda=0.5, no std", "lambda=0, no std")]
 REFS = ["lambda=0", "single-turn"]
 
 
@@ -98,26 +103,35 @@ def main():
                      f"{pct(nf) if nf is not None else '-'} | {seeds(d['turn1_by_seed'])} | "
                      f"{seeds(d['final_by_seed'])} |")
 
+    f = lambda x: "-" if x is None else f"{x[0]:+.1%} [{x[1]:+.1%}, {x[2]:+.1%}]"
     comps = []
+
+    def compare(label, ref):
+        d, r = data[label], data[ref]
+        t1 = paired(d["mt3"], r["mt3"], "turn1", "turn1")
+        fi = paired(d["mt3"], r["mt3"], "final", "final")
+        # gain difference: (final - turn1)_A - (final - turn1)_B, paired per task
+        ga = {t: {"g": v["final"] - v["turn1"]} for t, v in d["mt3"].items()}
+        gb = {t: {"g": v["final"] - v["turn1"]} for t, v in r["mt3"].items()}
+        gn = paired(ga, gb, "g", "g")
+        nf = paired(d["nofb"], r["nofb"], "final", "final") if d["nofb"] and r["nofb"] else None
+        lines.append(f"| {label} | {f(t1)} | {f(fi)} | {f(gn)} | {f(nf)} |")
+        comps.append({"a": label, "b": ref, "turn1": t1, "final": fi, "gain": gn, "nofb": nf})
+
+    head = ["| Arm | turn 1 | final | gain | no error |", "|---|---|---|---|---|"]
+    std_arms = [label for label, *_ in ARMS]
     for ref in REFS:
         if ref not in data:
             continue
-        lines += [f"\n## Paired differences vs {ref} (95% CI, bootstrap over tasks)\n",
-                  "| Arm | turn 1 | final | gain | no error |", "|---|---|---|---|---|"]
-        r = data[ref]
-        for label, d in data.items():
-            if label == ref:
-                continue
-            t1 = paired(d["mt3"], r["mt3"], "turn1", "turn1")
-            fi = paired(d["mt3"], r["mt3"], "final", "final")
-            # gain difference: (final - turn1)_A - (final - turn1)_B, paired per task
-            ga = {t: {"g": v["final"] - v["turn1"]} for t, v in d["mt3"].items()}
-            gb = {t: {"g": v["final"] - v["turn1"]} for t, v in r["mt3"].items()}
-            gn = paired(ga, gb, "g", "g")
-            nf = paired(d["nofb"], r["nofb"], "final", "final") if d["nofb"] and r["nofb"] else None
-            f = lambda x: "-" if x is None else f"{x[0]:+.1%} [{x[1]:+.1%}, {x[2]:+.1%}]"
-            lines.append(f"| {label} | {f(t1)} | {f(fi)} | {f(gn)} | {f(nf)} |")
-            comps.append({"a": label, "b": ref, "turn1": t1, "final": fi, "gain": gn, "nofb": nf})
+        lines += [f"\n## Paired differences vs {ref} (95% CI, bootstrap over tasks)\n"] + head
+        for label in data:
+            if label != ref and label in std_arms:
+                compare(label, ref)
+    pairs = [(a, b) for a, b in REFS_EXTRA if a in data and b in data]
+    if pairs:
+        lines += ["\n## No std scaling: paired differences vs lambda=0 without std (95% CI)\n"] + head
+        for a, b in pairs:
+            compare(a, b)
 
     if missing:
         lines += ["\n## Not found yet (skipped)\n"] + [f"- {m}" for m in missing]
