@@ -1,0 +1,617 @@
+% Appendix = technical report. Everything not in the main paper: setup details, every run, every table,
+% method details of each analysis, negative results, and how to re-derive each number without a GPU.
+
+\section*{Appendix overview}
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item[\ref{app:env}] Environment, tasks, prompts and reward
+  \item[\ref{app:train}] Training details and the list of every run
+  \item[\ref{app:eval}] Evaluation protocol and probe definitions
+  \item[\ref{app:results}] Complete results, per seed
+  \item[\ref{app:first}] First-attempt analysis
+  \item[\ref{app:content}] Feedback content: placebo, mismatched feedback and the adoption test
+  \item[\ref{app:penalty}] Turn penalty and advantage normalisation
+  \item[\ref{app:negative}] Hypotheses that failed and claims corrected during the analysis
+  \item[\ref{app:v1}] Background: the single-turn system and its baselines (MigrateRL v1)
+  \item[\ref{app:repro}] Reproducibility index, results bundles and infrastructure notes
+  \item[\ref{app:open}] Open questions and next experiments
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Environment, tasks, prompts and reward}\label{app:env}
+
+\subsection{Runtimes}
+Three separate Python environments, pinned by lock files in the repository: \texttt{envs/legacy}
+(pandas 1.3.5, NumPy 1.21.6) produces reference outputs; \texttt{envs/modern} (pandas 2.2.3, NumPy 2.2.6)
+runs candidate code; \texttt{envs/train} (vLLM \citep{kwon2023vllm} and PyTorch) serves and trains models.
+They are kept apart because vLLM and PyTorch pin their own NumPy, and sharing an environment could silently
+change what counts as a correct migration.
+
+\subsection{Task construction}
+A generator model (Gemma~4 31B, FP8, served with vLLM) wrote about 4{,}550 candidate tasks (3{,}250 of
+training types, 1{,}300 of held-out types). A filter that trusts nothing the generator claims keeps a task only
+if (i) its legacy code runs on 12 generated inputs in the legacy runtime, (ii) it crashes, warns or changes
+behaviour in the modern runtime on at least 80\% of them, and (iii) a migration exists that scores 1 under the
+full reward. Migration types are re-derived from the code and the runtime messages; comments are stripped
+(the generator annotated deprecated lines). Near-duplicates are clustered by token-shingle Jaccard similarity
+($\ge0.7$); splits are assigned by cluster so near-twins never straddle train and test, and train keeps at most
+five tasks per cluster.
+
+\textbf{Splits.} Train 1{,}762 tasks; \texttt{heldout\_id} 200 tasks of the 24 training types (used for every
+result in this paper); \texttt{heldout\_cat} 138 tasks of three types never trained on (\texttt{mad},
+\texttt{lookup}, \texttt{dt\_weekofyear}; \cref{app:v1}). A task can need several migrations: in train, 575
+tasks have one type, 889 two, 296 three and 2 four; in \texttt{heldout\_id}, 57, 105 and 38 have one, two and
+three. \Cref{tab:types} lists the types.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Migration types and the number of tasks containing each (a task can contain several).}
+\label{tab:types}
+\input{types_table}
+\end{table}
+
+\textbf{Known dataset limits.} (1) The generator is repetitive for narrow single-API requests (34--69\% exact
+structural duplicates); 133 accepted \texttt{weekofyear} tasks collapsed to about 26 distinct ones. (2) Tasks are
+kept only if the generator's own migration is correct, which under-represents hard variants (e.g.\ append loops
+from an empty DataFrame, where pandas 1.3 produces float64 columns; 46 of 273 migration rejections were
+dtype-only). (3) The textbook replacement for \texttt{sum(level=0)} is not equivalent: \texttt{groupby(level=0)}
+sorts groups, so the equivalent is \texttt{groupby(level=0, sort=False)}; verification inputs are unsorted for
+this reason. (4) A manual review of 15 rejected migrations found no correct migration rejected by the
+comparator. (5) pandas 2.2's ``Downcasting object dtype arrays on .fillna'' warning appeared in 22 candidates
+and is not a catalogued type.
+
+\subsection{Prompts (verbatim)}
+\textbf{System:} \emph{You migrate Python code from pandas 1.3 / NumPy 1.21 to pandas 2.2 / NumPy 2.x. The
+migrated code must behave identically: same outputs, dtypes, and names.}
+
+\textbf{User (turn 1):}
+\begin{verbatim}
+Migrate this function so it runs on pandas 2.2 and NumPy 2.x with no DeprecationWarning or
+FutureWarning, and returns exactly what it returns today.
+
+```python
+{legacy code}
+```
+
+`pd`, `np`, and `io` are already imported. Keep the function name `{entry}` and its arguments.
+
+Arguments use {"__df__": ...} for a DataFrame and {"__series__": ...} for a Series.
+
+Example 1
+  arguments: {...}
+  returns: {...}
+
+Example 2 ...
+
+Reply with the complete migrated function in a single ```python code block. Do not call the
+function or add example usage.
+
+Running the current code on pandas 2.2 / NumPy 2.x with the examples above gives:
+```text
+{error / warnings / output diff of the LEGACY code on the two visible examples}
+```
+\end{verbatim}
+The final block is removed in the \emph{no error} probe. The \emph{budget note} probe appends:
+\emph{``You get exactly one attempt: your reply is final, and no test results or second chance will follow.
+Make sure every change needed is in this reply.''}
+
+\textbf{Follow-up turn} (after a failed attempt):
+\begin{verbatim}
+Running your code on pandas 2.2 / NumPy 2.x with the examples gives:
+```text
+{feedback on the previous attempt, visible examples only, at most 1500 characters}
+```
+
+Fix the problems and reply with the complete migrated function in a single ```python code block.
+\end{verbatim}
+The \emph{placebo} replaces the whole message with \emph{``Your code did not pass the checks on the
+examples.''} The \emph{mismatched} control keeps the follow-up template but inserts another task's legacy-code
+feedback (\cref{app:eval}). In both controls the episode still stops on a real visible pass.
+
+\subsection{Reward, feedback and sandbox}
+The reward is 1 only if the reply contains a Python code block that parses, passes an AST check, defines the
+entry function, runs in the modern runtime, raises no \texttt{DeprecationWarning}, \texttt{FutureWarning} or
+\texttt{PendingDeprecationWarning} at definition or call time, and matches the legacy output on all ten hidden
+inputs (comparison of values, dtypes, names and index). A reply with no code block gets $-0.1$; everything else
+gets 0. Each result carries a reason code: \texttt{pass}, \texttt{no\_code}, \texttt{syntax}, \texttt{ast},
+\texttt{timeout}, \texttt{crash}, \texttt{missing\_entry}, \texttt{define\_error}, \texttt{warning},
+\texttt{mismatch}. The last attempt's reward is the episode's reward.
+
+Feedback is computed on the two \emph{visible} inputs only: the exception, every new deprecation warning, or a
+wrong output next to the expected one. Hidden inputs never reach the policy. Visible inputs use seeds 0--1;
+training scores on hidden seeds 100--109; evaluation uses fresh seeds per round, disjoint from training.
+
+\textbf{Leakage and reward hacking.} 13 scripted cheaters (constant output, echoing arguments, hard-coding the
+visible examples, suppressing or clearing warnings, monkey-patching removed APIs back in, swallowing errors,
+changing global options, loading the legacy pandas from disk, private \texttt{\_append}, \ldots) all score 0 on
+20 hand-written seed tasks. The AST check is load-bearing: without it four cheaters score on 1--3 of 20 tasks.
+The sandbox blocks network access, limits memory, CPU and wall time, rejects forged result output with a per-job
+nonce, and hides the legacy environment from modern runs.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Training details and the list of every run}\label{app:train}
+
+\begin{table}[h]
+\centering
+\small
+\caption{GRPO configuration shared by every multi-turn run (\texttt{configs/mt\_1p5b*.json}).}
+\label{tab:hparams}
+\resizebox{\linewidth}{!}{\begin{tabular}{ll@{\hspace{3em}}ll}
+\toprule
+Model & Qwen2.5-Coder-1.5B-Instruct & Turns per episode & 3 \\
+Tasks per step & 32 & Rollouts per task (group) & 8 \\
+Steps & 150 (checkpoint 150 evaluated) & Learning rate & $10^{-6}$ \\
+KL coefficient $\beta$ & 0.02 (k3 estimator, to the base model) & PPO clip $\epsilon$ & 0.2 \\
+Max new tokens per turn & 1024 & Context length & 8192 \\
+Master weights & fp32 & Generation & vLLM, in-process, weights synced each step \\
+Advantage & $(r-\bar r)/(\sigma_r+10^{-4})$ per group & Groups with no reward variance & dropped \\
+Loss normalisation & token mean over kept sequences & Training-time eval & 100 tasks $\times$ 4, every 25 steps \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Credit and masking.} The episode reward (its last attempt on hidden inputs, minus $\lambda(k-1)$ for a
+pass on turn $k$) is assigned to every policy token of every turn; environment tokens (feedback) are masked from
+the loss. With \texttt{scale\_by\_std=false} the advantage is $r-\bar r$. A passing reply at turn 3 with
+$\lambda=0.5$ earns $1-2\cdot0.5=0$, the same as a failure (\cref{app:penalty}).
+
+\textbf{Compute.} Each training run uses one H100 (PCIe) for about 2.5 hours (150 steps at about 61\,s per step, measured on the turn-penalty run in \cref{app:v1}; runs that take more turns per episode are slower); each 200-task evaluation (1{,}600 episodes) takes minutes once the vLLM server is up. The study added 14 training runs and about 70 evaluations.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Every multi-turn training run in this paper (all 150 steps, checkpoint 150). Run folders are
+\texttt{results/<run>/}; job ids identify the Slurm logs in the results bundle.}
+\label{tab:runs}
+\begin{tabular}{llcccl}
+\toprule
+Run & Config & Seed & $\lambda$ & std scaling & Slurm job \\
+\midrule
+\texttt{mt\_s1}, \texttt{mt\_s2} & \texttt{mt\_1p5b(\_s2)} & 1, 2 & 0 & yes & v1 \\
+\texttt{mt\_s3} & \texttt{mt\_1p5b\_s3} & 3 & 0 & yes & 1288003 \\
+\texttt{mt\_tp\_s1}, \texttt{mt\_tp\_s2} & \texttt{mt\_1p5b\_tp(\_s2)} & 1, 2 & 0.1 & yes & v1 \\
+\texttt{mt\_tp\_s3} & \texttt{mt\_1p5b\_tp\_s3} & 3 & 0.1 & yes & 1288004 \\
+\texttt{tp005\_s1}, \texttt{tp005\_s2} & \texttt{mt\_1p5b\_tp005(\_s2)} & 1, 2 & 0.05 & yes & 1288005--06 \\
+\texttt{tp02\_s1}, \texttt{tp02\_s2} & \texttt{mt\_1p5b\_tp02(\_s2)} & 1, 2 & 0.2 & yes & 1288007--08 \\
+\texttt{tp0005\_s1}, \texttt{tp0005\_s2} & \texttt{mt\_1p5b\_tp0005(\_s2)} & 1, 2 & 0.005 & yes & 1288907--08 \\
+\texttt{nostd\_s1}, \texttt{nostd\_s2} & \texttt{mt\_1p5b\_tp005\_nostd(\_s2)} & 1, 2 & 0.05 & no & 1288909--10 \\
+\texttt{nostd0\_s1}, \texttt{nostd0\_s2} & \texttt{mt\_1p5b\_nostd(\_s2)} & 1, 2 & 0 & no & 1289276--77 \\
+\texttt{nostd05\_s1}, \texttt{nostd05\_s2} & \texttt{mt\_1p5b\_tp05\_nostd(\_s2)} & 1, 2 & 0.5 & no & 1289278--79 \\
+\bottomrule
+\end{tabular}
+\end{table}
+Job-to-run mapping follows submission order and was confirmed against each run's \texttt{config.json} (seed,
+$\lambda$, \texttt{scale\_by\_std}) and its logged training-time evaluation. Single-turn GRPO (\texttt{st\_s1},
+\texttt{st\_s2}) and RFT (\texttt{rft\_s1}, \texttt{rft\_s2}) are described in \cref{app:v1}.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Evaluation protocol and probe definitions}\label{app:eval}
+
+\textbf{Samples and seeds.} Every evaluation runs 8 samples per task on the 200 \texttt{heldout\_id} tasks with
+hidden seeds of round \texttt{eval:final} (one task had legacy-failing inputs replaced by spare seeds),
+sampling at temperature 1.0 from a vLLM server on one H100. Each run records its commit, its exact flags and every
+reply, feedback message and reward reason (\texttt{trajectories.jsonl}).
+
+\textbf{Measures.} \emph{Turn 1}: the share of episodes whose first attempt passes, read from step 0 of the
+3-turn evaluation (the first prompt is identical in all 3-turn conditions, so it also serves as a sanity check
+between conditions). \emph{Final}: pass after up to three turns. \emph{pass@$k$}: the unbiased estimator of
+\citet{chen2021codex} from 8 samples per task. \emph{No error}: one attempt without the legacy-error block.
+\emph{Budget}: one attempt with the error block and the budget note.
+
+\textbf{Mismatched feedback.} After a failed turn $k$ of sample $i$ on task $t$, the policy is shown the
+legacy-code feedback of a donor task drawn with \texttt{random.Random("t|i|k")} from the tasks whose migration
+types do not overlap with $t$'s. The message is real, well formed and wrong for the current code. Stopping still
+uses the real visible result.
+
+\textbf{Statistics.} Seeds are pooled as per-task means; differences are paired over tasks with 10{,}000
+bootstrap resamples of tasks. The intervals do not include training-seed variance; with two or three seeds per
+arm we report every seed (\cref{app:results}).
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Complete results, per seed}\label{app:results}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Every multi-turn arm (formal evaluation, 200 tasks, 8 samples). Per-seed values in parentheses.
+\emph{Gain} = final $-$ turn~1. \emph{Budget}: one attempt with the budget note.}
+\label{tab:allarms}
+\resizebox{\linewidth}{!}{\begin{tabular}{lcllcll}
+\toprule
+Arm & seeds & turn 1 & final & gain & no error & budget \\
+\midrule
+Single-turn GRPO & 2 & 79.0 (78.9 / 79.2) & 81.8 (82.0 / 81.5) & +2.7 & 67.9 (67.4 / 68.4) & 78.0 / 78.9 \\
+$\lambda=0$ & 3 & 60.1 (57.0 / 60.8 / 62.6) & 84.1 (84.2 / 83.6 / 84.5) & +24.0 & 27.1 (21.8 / 25.6 / 33.9) & 57.6 / 60.9 / 63.7 \\
+$\lambda=0.005$ & 2 & 78.1 (78.4 / 77.8) & 83.8 (83.8 / 83.8) & +5.7 & 66.9 (67.2 / 66.5) & 77.7 / 77.9 \\
+$\lambda=0.05$ & 2 & 78.0 (77.3 / 78.6) & 82.9 (82.9 / 82.9) & +4.9 & 64.8 (63.8 / 65.8) & 77.5 / 77.6 \\
+$\lambda=0.1$ & 3 & 78.9 (78.1 / 78.2 / 80.4) & 83.9 (83.6 / 83.6 / 84.7) & +5.0 & 66.6 (67.1 / 66.6 / 66.1) & 78.8 / 78.0 / 80.1 \\
+$\lambda=0.2$ & 2 & 78.9 (78.3 / 79.6) & 83.7 (83.0 / 84.4) & +4.8 & 64.9 (64.8 / 65.1) & 78.2 / 79.3 \\
+\midrule
+$\lambda=0$, no std & 2 & 46.3 (46.0 / 46.6) & 81.2 (80.8 / 81.6) & +34.9 & 14.1 (12.2 / 16.1) & 47.6 / 46.6 \\
+$\lambda=0.05$, no std & 2 & 38.1 (38.9 / 37.3) & 78.7 (79.4 / 78.0) & +40.6 & 7.8 (7.4 / 8.3) & 39.6 / 38.0 \\
+$\lambda=0.5$, no std & 2 & 68.8 (68.1 / 69.5) & 80.7 (81.1 / 80.2) & +11.8 & 50.3 (48.6 / 51.9) & 67.6 / 66.9 \\
+\midrule
+Base model & -- & 9.4 & 17.6 & +8.2 & 1.9 & 8.4 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Paired differences (percentage points, 95\% bootstrap CI over tasks).}
+\label{tab:paired}
+\resizebox{\linewidth}{!}{\begin{tabular}{llllll}
+\toprule
+Arm & reference & turn 1 & final & gain & no error \\
+\midrule
+$\lambda=0$ & single-turn & $-18.9$ [$-23.5$, $-14.3$] & $+2.3$ [$+1.0$, $+4.0$] & $+21.2$ [$+16.9$, $+25.5$] & $-40.8$ [$-46.4$, $-35.3$] \\
+$\lambda=0.005$ & single-turn & $-0.9$ [$-2.1$, $+0.3$] & $+2.0$ [$+0.7$, $+3.7$] & $+2.9$ [$+1.8$, $+4.2$] & $-1.1$ [$-2.4$, $+0.2$] \\
+$\lambda=0.05$ & single-turn & $-1.1$ [$-2.4$, $+0.2$] & $+1.2$ [$-0.1$, $+2.6$] & $+2.2$ [$+1.1$, $+3.4$] & $-3.1$ [$-5.2$, $-1.2$] \\
+$\lambda=0.1$ & single-turn & $-0.1$ [$-1.2$, $+1.0$] & $+2.2$ [$+0.8$, $+3.8$] & $+2.3$ [$+1.2$, $+3.6$] & $-1.3$ [$-2.9$, $+0.2$] \\
+$\lambda=0.2$ & single-turn & $-0.1$ [$-1.3$, $+1.2$] & $+2.0$ [$+0.6$, $+3.6$] & $+2.1$ [$+0.9$, $+3.5$] & $-3.0$ [$-4.8$, $-1.3$] \\
+\midrule
+$\lambda=0.005$ & $\lambda=0$ & $+18.0$ [$+13.6$, $+22.4$] & $-0.3$ [$-1.6$, $+0.9$] & $-18.3$ [$-22.4$, $-14.1$] & $+39.8$ [$+34.5$, $+45.2$] \\
+$\lambda=0.05$ & $\lambda=0$ & $+17.8$ [$+13.5$, $+22.2$] & $-1.2$ [$-2.2$, $-0.3$] & $-19.0$ [$-23.2$, $-14.8$] & $+37.7$ [$+32.4$, $+43.2$] \\
+$\lambda=0.1$ & $\lambda=0$ & $+18.8$ [$+14.5$, $+23.1$] & $-0.1$ [$-1.1$, $+0.9$] & $-18.9$ [$-23.1$, $-14.7$] & $+39.5$ [$+34.2$, $+45.0$] \\
+$\lambda=0.2$ & $\lambda=0$ & $+18.8$ [$+14.5$, $+23.2$] & $-0.4$ [$-1.6$, $+0.8$] & $-19.2$ [$-23.3$, $-15.0$] & $+37.8$ [$+32.6$, $+43.2$] \\
+\midrule
+$\lambda=0.05$, no std & $\lambda=0$, no std & $-8.2$ [$-10.4$, $-6.0$] & $-2.5$ [$-3.7$, $-1.3$] & $+5.7$ [$+3.4$, $+8.1$] & $-6.3$ [$-8.6$, $-4.2$] \\
+$\lambda=0.5$, no std & $\lambda=0$, no std & $+22.5$ [$+18.2$, $+26.9$] & $-0.5$ [$-1.7$, $+0.6$] & $-23.0$ [$-27.2$, $-19.0$] & $+36.2$ [$+31.4$, $+41.2$] \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Turn-1 pass@$k$} (seeds 1--2, with the legacy error): base 9.6 / 22.5 (pass@1 / pass@8); single-turn
+79.3 / 82.5; $\lambda=0$ 58.9 / 71.2; $\lambda=0.1$ 78.2 / 83.0. Differences: $\lambda=0$ $-$ single-turn
+pass@1 $-20.4$ [$-25.1$, $-15.8$], pass@8 $-11.2$ [$-15.2$, $-7.5$]; $\lambda=0.1$ $-$ single-turn pass@1
+$-1.2$ [$-2.3$, $-0.0$], pass@8 $+0.5$ [$+0.0$, $+1.5$]. Without the legacy error (pass@1 / pass@2 / pass@4 /
+pass@8): base 1.9 / 3.2 / 5.0 / 7.0; single-turn 67.9 / 70.4 / 71.8 / 72.8; $\lambda=0$ 23.7 / 29.0 / 33.1 /
+36.5; $\lambda=0.1$ 66.9 / 69.8 / 70.5 / 70.8. (Seeds 1--2 throughout this paragraph, so values differ slightly
+from the 3-seed rows of \cref{tab:allarms}.)
+
+\textbf{Feedback conditions, 3 turns} (seeds 1 / 2 / 3 where available): $\lambda=0$ real 83.9 (seeds 1--2),
+placebo 73.8 (seeds 1--2) and 75.7 (seed 3), mismatched 71.3 / 66.4 / 70.0; $\lambda=0.1$ real 83.6, placebo
+80.5 and 81.7, mismatched 80.2 / 79.7 / 81.6; single-turn mismatched 79.3 / 79.9; base real 17.6, placebo 12.1,
+mismatched 10.7.
+
+\textbf{Training-time evaluations} (100 training-split tasks $\times$ 4 samples, training hidden seeds, step 150;
+not comparable in level to the formal evaluation): $\lambda=0$ seed 3 turn 1 68.5\%, final 85.8\%; $\lambda\ge0.05$
+turn 1 81.5--84.5\%, final 85--87\%; $\lambda=0.005$ 81.3 / 81.0\%, final 85.8 / 86.0\%; no std: $\lambda=0$
+48.7 / 49.7\%, $\lambda=0.05$ 42.0 / 40.8\%, $\lambda=0.5$ 73.5 / 70.5\%. With std scaling the turn-1 curves of
+penalised and unpenalised runs separate between steps 50 and 100.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{First-attempt analysis}\label{app:first}
+
+\texttt{harness/turn1\_analysis.py} classifies every first attempt: whether it returns the legacy code unchanged
+(AST-equal), its \texttt{difflib} similarity to the legacy code, its reward reason and exception class, and for
+crashes of the form \emph{``has no attribute 'X'''} or \emph{``\texttt{np.X} was removed''} whether \texttt{X}
+was used in the legacy code (left over) or is new. It also extracts the error message the prompt showed and
+checks whether each failure's message (class name plus 70 characters) was already in it.
+
+\begin{table}[h]
+\centering
+\small
+\caption{First attempts with the legacy error in the prompt (seeds 1--2, 8 samples, 200 tasks).}
+\label{tab:first}
+\resizebox{\linewidth}{!}{\begin{tabular}{lcccc}
+\toprule
+Arm & removed API left in place & new attribute mistake & failure not shown in prompt & left-over names: shown / not shown \\
+\midrule
+Base & 29.4\% & 1.4\% & 32.7\% & 220 / 250 \\
+Single-turn & 1.3\% & 0.1\% & 9.0\% & 0 / 41 \\
+$\lambda=0$ & 13.8\% & 0.1\% & 24.7\% & 27 / 414 \\
+$\lambda=0.1$ & 1.5\% & 0.1\% & 10.7\% & 2 / 45 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+Most frequent left-over names for $\lambda=0$ with the error shown: \texttt{ptp} 116, \texttt{append} 110,
+\texttt{find\_common\_type} 72, \texttt{alltrue} 48, \texttt{Int64Index} 41. Caveat: ``left over'' counts any
+missing attribute also used in the legacy code; single-turn's few cases (\texttt{fillna}, \texttt{dropna},
+\texttt{to\_frame}) are type errors on the wrong object, not removed APIs. An explicit removed-API list would be
+cleaner.
+
+\textbf{Without the error in the prompt} (seeds 1--2): legacy returned unchanged: base 2.5\%, single-turn 0.0\%,
+$\lambda=0$ 1.0\%, $\lambda=0.1$ 0.0\%; median similarity to legacy 0.77 / 0.53 / 0.67 / 0.53; removed API left
+in place 41.7\% / 1.6\% / 26.2\% / 1.7\%. Top left-over names for $\lambda=0$: \texttt{find\_common\_type} 409,
+\texttt{ptp} 149, \texttt{iteritems} 85, \texttt{append} 56, \texttt{Int64Index} 45. Failure classes (share of
+all first attempts): $\lambda=0$ AttributeError 26.3\%, TypeError 20.7\%, FutureWarning 13.7\%,
+DeprecationWarning 11.2\%; single-turn FutureWarning 14.5\%, DeprecationWarning 7.0\%, TypeError 2.2\%,
+AttributeError 1.7\%. Without the pointer, single-turn and penalised agents still remove the hard-breaking APIs
+and fail mostly on warnings; the multi-turn agent crashes.
+
+\textbf{Budget note, side by side} ($\lambda=0$, seeds 1--2, normal vs.\ note): unchanged 0.0 / 0.0\%;
+similarity 0.59 / 0.57; AttributeError 13.8 / 13.1\%; failure mix warning 49 / 50\%, crash 45 / 43\%; left-over
+names in the same order (\texttt{ptp} 116 / 108, \texttt{append} 110 / 98, \texttt{find\_common\_type} 72 / 67,
+\texttt{alltrue} 48 / 51, \texttt{Int64Index} 41 / 44). The note changes nothing measurable.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Feedback content: placebo, mismatched feedback and the adoption test}\label{app:content}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Mismatched minus placebo feedback, 3 turns, 3 seeds pooled.}
+\label{tab:mismatch}
+\begin{tabular}{lccc}
+\toprule
+Agent & turn 1 (identical prompts) & final & gain from later turns under placebo \\
+\midrule
+$\lambda=0$ & $+0.2$ [$-0.7$, $+1.1$] & $-5.2$ [$-6.7$, $-3.7$] & $+14.2$ \\
+$\lambda=0.1$ & $-0.2$ [$-0.7$, $+0.3$] & $-0.4$ [$-0.8$, $+0.1$] & $+1.7$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Adoption test} (\texttt{harness/misled\_check.py}). Unit: a follow-up turn whose previous attempt and new
+reply both contain code. For each such turn we reconstruct the donor task exactly as the mismatched control
+draws it, in all three conditions; under real and placebo feedback the agent never sees the donor's text, so
+those conditions give the chance rate. Measures:
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item \emph{adopt}: the reply introduces a name belonging to the donor's problem, i.e.\ an API name in the
+  donor's feedback (quoted, back-ticked, after a dot, keyword or call) or a name that at least 30\% of passing
+  migrations of the donor task add to its legacy code; excluding names in this episode's own prompt, its real
+  feedback, its previous code and its own task's typical fix. With \texttt{--code-only} comments and string
+  literals are ignored (\texttt{tokenize}).
+  \item \emph{fix-real}: the previous attempt's real error named an API used in the previous code, and the reply
+  removes it.
+  \item \emph{unchanged}: the reply's code is AST-identical to the previous attempt.
+\end{itemize}
+\textbf{Validation.} On synthetic episodes with misleading edits planted in half of the mismatched follow-ups,
+the detector found 52\% under mismatch and 0\% under real and placebo feedback. A first version that only
+counted donor API names found 0\% because a misled agent applies the donor's \emph{fix}, not its broken name;
+the fix vocabulary was added for this reason. On the real runs, the reconstructed donor text equalled the text
+actually shown on 100\% of mismatched follow-up turns.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Adoption test, follow-up turns, 3 seeds pooled, comments and strings ignored (counting them changes
+\emph{adopt} by less than 1 point).}
+\label{tab:adopt}
+\begin{tabular}{llrcccc}
+\toprule
+Agent & feedback & turns & adopt & fix-real (n) & unchanged & turn passes \\
+\midrule
+$\lambda=0$ & real & 2509 & 1.1\% & 69.7\% (657) & 24.2\% & 45.8\% \\
+ & placebo & 3046 & 1.0\% & 31.6\% (918) & 25.5\% & 22.4\% \\
+ & mismatched & 3251 & 20.4\% & 17.9\% (1017) & 45.0\% & 13.1\% \\
+\midrule
+$\lambda=0.1$ & real & 1492 & 1.0\% & 84.4\% (32) & 39.8\% & 16.2\% \\
+ & placebo & 1646 & 1.2\% & 68.6\% (35) & 44.5\% & 4.9\% \\
+ & mismatched & 1663 & 23.3\% & 34.4\% (61) & 47.4\% & 4.4\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+Mismatched minus placebo, paired over tasks: $\lambda=0$ adopt $+17.8$ [$+15.0$, $+20.7$] (132 tasks), fix-real
+$-20.4$ [$-29.5$, $-11.8$] (58), unchanged $+19.3$ [$+16.0$, $+22.5$], turn passes $-19.7$ [$-24.3$, $-15.2$];
+$\lambda=0.1$ adopt $+19.4$ [$+14.9$, $+24.3$] (77), fix-real $-10.4$ [$-33.1$, $+15.4$] (13, underpowered),
+unchanged $+5.7$ [$-0.2$, $+11.4$], turn passes $-1.3$ [$-8.3$, $+5.8$]. Most adopted names: \texttt{agg},
+\texttt{ffill}, \texttt{float}, \texttt{map}, \texttt{include\_groups}, \texttt{apply}, \texttt{result\_type},
+\texttt{asarray}, \texttt{ptp}, \texttt{trapezoid}: donor fixes, not donor errors. Limits: adoption is detected only
+through names, so edits toward the donor's problem that add no recognisable name are missed (the rate is a
+lower bound); the generic names among the top ones are controlled by the identical chance computation.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Turn penalty and advantage normalisation}\label{app:penalty}
+
+\textbf{Advantages in an all-pass group.} With $G=8$ rollouts that all pass, $m$ of them on turn 1 and the rest on
+turn 2, rewards are $1$ and $1-\lambda$. The mean-centred advantages are $\pm$ fractions of $\lambda$; divided by
+the group standard deviation $\sigma\propto\lambda$ plus $\epsilon=10^{-4}$ they become
+$\approx\pm\lambda/(\lambda+2\epsilon)$ for a balanced group: 0.996 at $\lambda=0.05$, 0.96 at 0.005 and 0.83 at
+0.001. Without scaling they are $\pm\lambda/2$: 0.025 at $\lambda=0.05$ and 0.25 at $\lambda=0.5$, against about
+$\pm0.5$ for a balanced pass/fail group.
+
+\textbf{Training-log signal} (\texttt{harness/penalty\_signal.py}). \emph{Task-mixed} groups contain a pass and a
+fail; \emph{penalty-only} groups all pass with different turn counts (informative only because $\lambda>0$);
+\emph{diluted} is the penalty-only share of the groups actually trained on.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Training logs, means over steps 1--50 / 51--100 / 101--150. Two values = seeds 1, 2.}
+\label{tab:signal}
+\resizebox{\linewidth}{!}{\begin{tabular}{llllll}
+\toprule
+Run & train pass & task-mixed & penalty-only & diluted & KL \\
+\midrule
+$\lambda=0$, std (seed 3) & 31 / 77 / 87\% & 53 / 29 / 7\% & 1.8 / 0.1 / 0.0\% & -- & -- \\
+$\lambda=0.05$--$0.2$, std (5 runs) & 30--32 / 77 / 86--88\% & 52--55 / 28--31 / 6--9\% & 6.7--6.9 / 15.8--17.8 / 6.2--9.5\% & -- & -- \\
+\midrule
+$\lambda=0$, no std & 31, 30 / 76, 75 / 84, 85\% & 53, 51 / 33, 32 / 20, 19\% & $\approx0$ & $\approx0$ & .004 / .029 / .040, .039 \\
+$\lambda=0.05$, no std & 31, 31 / 74, 74 / 82, 80\% & 54, 53 / 40, 36 / 27, 34\% & 6, 8 / 26, 29 / 40, 36\% & 10, 12 / 39, 44 / 60, 52\% & .004 / .027 / .034, .028 \\
+$\lambda=0.5$, no std & 29, 28 / 71, 70 / 83, 83\% & 52, 51 / 43, 44 / 22, 24\% & $\approx0$ / 16, 17 / 24, 23\% & $\approx0$ / 27, 28 / 53, 48\% & .003 / .031, .033 / .057, .055 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+The small non-zero penalty-only share at $\lambda=0$ early in training comes from all-failing groups with
+different reward values (e.g.\ $-0.1$ for no code), not from a penalty. A slightly negative value at
+$\lambda=0.5$ early on (seed 1) is the turn-3 effect: a group whose only passes came at turn 3 has no reward
+variance.
+
+\textbf{Dilution account (hypothesis).} At unscaled $\lambda=0.05$, half of the trained groups late in training
+carry advantages of $\pm0.025$ yet count fully in the token-mean denominator and the KL term. Consistent with this,
+training pass rises 2--4 points more slowly than unscaled $\lambda=0$ and the policy moves less from the
+reference (lower KL); at $\lambda=0.5$ the same groups carry $\pm0.25$, the policy moves furthest (highest KL)
+and turn 1 improves. The causal test, not run, is to exclude penalty-only groups' tokens from the denominator
+(or to train only on task-mixed groups) at unscaled $\lambda=0.05$.
+
+\textbf{Confounds.} (1) At $\lambda=0.5$ a third-turn pass earns 0, so this run also removes all credit for
+third-turn fixes (mean turns 1.48 late in training; feedback lift $\approx0$). $\lambda=0.3$ would test a large
+penalty without this. (2) Removing standard-deviation scaling also lowers the unpenalised turn~1 (46.3 vs.\ 60.1)
+and final pass (81.2 vs.\ 84.1), so scaled and unscaled runs are compared only within their own family.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Hypotheses that failed and claims corrected during the analysis}\label{app:negative}
+
+Hypotheses fixed before running: \textbf{H1} (the first attempt is \emph{deferred, not lost}: pass@8 close to
+single-turn, and a stated budget recovers most of the gap). Half-supported: pass@8 closes about half of the gap,
+but the budget note recovers nothing. \textbf{H2} (a Pareto curve in $\lambda$ up to some value). Rejected in
+form: there is no curve but a threshold below 0.005. \textbf{H3} (real feedback beats placebo and mismatched
+feedback, with a margin that depends on the training regime). Supported.
+
+Claims we made and then corrected while analysing, kept here because they are easy mistakes to repeat:
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item ``The multi-turn agent \emph{waits} for the error'' $\to$ it does not wait or copy the legacy code; it
+  edits less and leaves removed APIs in place.
+  \item ``Without the error the multi-turn agent drops to 24\%'' $\to$ 22--34\% across three seeds (mean 27\%).
+  \item ``The penalty model is not misled by wrong feedback'' $\to$ it adopts the other task's problem as often
+  (+19 points); it loses little because its remaining failures rarely pass on later turns.
+  \item ``The penalty switches off later turns'' $\to$ penalised agents still gain about 5 points from real
+  feedback, twice single-turn's gain.
+  \item ``The share of penalty-only groups tests whether $\lambda$'s size matters'' $\to$ that share depends only
+  on $\lambda>0$, so it cannot; the unscaled runs are the test.
+  \item ``Without scaling a small penalty does nothing'' (prediction) $\to$ it hurts ($-8.2$ turn 1).
+  \item An adoption detector that counts only donor API names $\to$ misses applied donor fixes (0\% on planted
+  data); fixed with the donor-fix vocabulary.
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Background: the single-turn system and its baselines (MigrateRL v1)}\label{app:v1}
+
+\begin{table}[h]
+\centering
+\small
+\caption{MigrateRL v1 results (evaluation hidden seeds, 2 training seeds pooled, 8 samples per task, 95\% CI over
+tasks). \texttt{heldout\_cat}: 138 tasks of three types never trained on.}
+\label{tab:v1}
+\begin{tabular}{lccc}
+\toprule
+Arm & held-out final & held-out turn 1 & \texttt{heldout\_cat} \\
+\midrule
+Codemod (hand-written AST rewrite rules) & 59.5 [52.5, 66.5] & 59.5 & 0.0 \\
+Base model, 3 turns & 17.6 [14.0, 21.4] & 9.4 & 7.2 \\
+Base model, best of 3 samples & 16.1 [11.8, 20.7] & -- & 10.0 \\
+RFT (SFT on base successes), 1 attempt & 45.8 & 45.8 & 7.5 \\
+Single-turn GRPO, 1 attempt & 79.3 [74.1, 84.4] & 79.3 & 2.9 \\
+Multi-turn GRPO ($\lambda=0$) & 83.9 [79.0, 88.6] & 58.9 & 7.9 \\
+Multi-turn GRPO + turn penalty 0.1 & 83.6 [78.7, 88.2] & 78.2 & 12.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+Paired differences: penalty vs.\ base (3 turns) $+65.9$ [$+60.7$, $+71.0$]; vs.\ codemod $+24.1$ [$+15.8$,
+$+32.3$]; single-turn GRPO vs.\ RFT at a matched generation budget (77k samples) $+33.5$ [$+28.6$, $+38.2$];
+unseen types, penalty vs.\ base best of 3 $+2.5$ [$+0.3$, $+4.9$] (weak; chosen after seeing the table); MBPP
+(general coding, greedy) 66.5\% vs.\ 66.1\% base, $+0.4$ [$-3.1$, $+3.9$]. The codemod beats the model only on
+the \texttt{level\_reduction} ordering rule; the model also wins on renames (93.1\% vs.\ 70.0\%).
+
+\textbf{RFT.} Supervised fine-tuning on the base model's own passing replies (exact duplicates removed, at most 8
+per task), two seeds. bf16 training produced non-finite gradients on 10 of 424 steps across the two seeds, all on
+micro-batches whose padded length was a multiple of 64; those steps are recomputed in fp32.
+The base model was sampled 44 times per training task (77{,}528 generations, matching GRPO's 76{,}800);
+passing replies were kept with exact duplicates removed and at most 8 per task (3{,}365 examples), then trained
+with SFT: 2 epochs, learning rate $10^{-5}$ with 3\% warm-up, no weight decay, 32 sequences per optimizer step,
+gradient clipping at 1.0, sequences up to 8{,}192 tokens, gradient checkpointing (\texttt{configs/rft\_1p5b(\_s2).json};
+seeds 1 and 2 use separately sampled data).
+
+\subsection*{Systems and profiling (single-GPU RL loop)}
+Trainer and vLLM share one H100 PCIe in one process; new weights are copied into vLLM after every step in under
+0.05\,s. Episodes are built in token space so the trained tokens are exactly the sampled ones, with packed
+micro-batches and a chunked LM head to fit 8k-token episodes. Peak memory is 67--68 GB of 80, about 22 GB of it
+vLLM's KV cache.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Where a training step's time goes (mean over 149 steps, per-step logs).}
+\label{tab:profile}
+\begin{tabular}{lcc}
+\toprule
+Phase & turn-penalty run (61 s/step) & single-turn run (63 s/step) \\
+\midrule
+Generation (vLLM) & 9\% & 5\% \\
+Sandbox, visible inputs (feedback) & 36\% & 36\% \\
+Sandbox, hidden inputs (reward) & 20\% & 36\% \\
+GRPO update & 35\% & 24\% \\
+Weight sync & $\approx$0\% & $\approx$0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The CPU sandbox, not the GPU, is the bottleneck (56--72\% of every step). A sandbox job costs about 1.3\,s of wall
+time, mostly process start-up (namespace, tmpfs, importing pandas); the migrated code runs in milliseconds. In the
+single-turn run the visible-input runs serve only a diagnostic, so 36\% of that step is avoidable.
+
+\textbf{Inside one GRPO update} (\texttt{torch.profiler}, step 3: 120 episodes, 17 micro-batches, 27\,s, GPU busy
+24.6\,s): matmuls take 27\% of GPU time, attention 28\%, elementwise ops and fp32$\to$bf16 weight casts about 30\%.
+Attention uses PyTorch's memory-efficient kernel because padded micro-batches need a mask, which rules out
+FlashAttention. Each micro-batch runs four forward passes (old log-probs, reference log-probs, the training forward
+and the gradient-checkpoint recompute). About 188k tokens per pass $\times$ 6 forward-equivalents $\approx$ 3.1 PFLOP
+in 25.9\,s $\approx$ 120 TFLOPS, about 16\% of the GPU's 756 dense bf16 TFLOPS; counting only the training forward
+and backward, MFU is about 8\%. The matmuls themselves run near 60\% of peak; the time is lost around them.
+
+\textbf{One fix applied and measured.} With one update epoch the ``old'' policy is the current one, so old
+log-probs can come from the training forward (\texttt{reuse\_old\_logp}). A unit test shows identical loss, KL,
+entropy, gradient norm and updated parameters. In a 6-step A/B on the turn-penalty configuration, update throughput
+rose from 1{,}468 to 1{,}764 trained tokens/s (+20\%), matching the expected 6/5; the whole step saves about 6\%.
+The A/B ran on two nodes with different sampled episodes, so only per-token throughput is compared; all reported
+results use the original path.
+
+\textbf{Not applied, by expected gain:} one sandbox job per reply covering visible and hidden inputs; pre-forked
+sandbox workers with pandas already imported; packing without padding so FlashAttention applies (likely also removes
+the bf16 NaN path); fused kernels for normalisation, rotary embeddings and SwiGLU.
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Reproducibility index, results bundles and infrastructure notes}\label{app:repro}
+
+\textbf{Bundles.} Two frozen bundles hold every evaluation run (all replies, feedback and reward reasons), every
+training log and config, the Slurm job outputs, and a \texttt{git archive} of the producing commit, with a
+SHA-256 manifest. Machine paths and the account name are replaced by placeholders. No model checkpoints.
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item \texttt{migraterl\_v1\_bundle.tar.gz} (16 MB, 573 files): MigrateRL v1. SHA-256
+  \texttt{eec41c89\ldots7124}.
+  \item \texttt{migraterl\_v2\_bundle.tar.gz} (48 MB, 907 files): v1 plus this study. SHA-256
+  \texttt{fc70ca17\ldots7b06}.
+  \item Both made from commit \texttt{569a9966}. \repo.
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Where each number comes from. All commands run on CPU from the repository root with \texttt{envs/legacy};
+run folders are under \texttt{results/}; \texttt{*} stands for the run name and the suffix \texttt{heldout\_id}.}
+\label{tab:repro}
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.2\textwidth}>{\raggedright\arraybackslash}p{0.42\textwidth}>{\raggedright\arraybackslash}p{0.3\textwidth}}
+\toprule
+Result & Command (\texttt{python -m \ldots}) & Run folders \\
+\midrule
+\cref{tab:main}, \cref{tab:allarms}, \cref{tab:paired}, \cref{fig:sweep} & \texttt{harness.sweep\_table} (writes \texttt{research/sweep\_heldout\_id.md} and \texttt{.json}) & \texttt{final/*\_mt3\_*}, \texttt{research/*\_mt3\_*}, \texttt{*\_nofb\_*}, \texttt{*\_budget\_*} \\
+Turn-1 pass@$k$, \cref{tab:first}, \cref{app:first} & \texttt{harness.turn1\_analysis --split heldout\_id --root \ldots\ arm=runs \ldots\ --compare A:B} & same, plus \texttt{research/*\_nofb\_*} \\
+\cref{tab:mismatch} & \texttt{harness.compare\_runs <mismatch runs> <placebo runs>} & \texttt{research/*\_mismatch\_*}, \texttt{final/*\_placebo\_*}, \texttt{research/*\_s3\_placebo\_*} \\
+\cref{tab:adopt} & \texttt{harness.misled\_check --model M --code-only --real \ldots\ --placebo \ldots\ --mismatch \ldots} & as above, plus the real 3-turn runs \\
+\cref{tab:signal} & \texttt{harness.penalty\_signal results/<run> \ldots} & training folders (\cref{tab:runs}) \\
+\cref{tab:v1} & \texttt{harness.final\_table configs/final\_table.json} & \texttt{final/} \\
+Any single run & \texttt{harness.reproduce <run>} (re-scores stored replies) & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{New evaluations} need a GPU: \texttt{scripts/research\_queue.sh evals} submits every probe for every
+checkpoint (skipping existing outputs); \texttt{slurm/eval\_model.sbatch} with \texttt{FEEDBACK}, \texttt{TURNS},
+\texttt{PLACEBO}, \texttt{MISMATCH}, \texttt{BUDGET}.
+
+\textbf{Infrastructure notes.} vLLM start-up on a slow shared Lustre filesystem took up to about an hour once, so
+the evaluation script waits up to 90 minutes for the server and fails loudly instead of falling through. Two nodes
+were excluded as unreliable. The sandbox hides \texttt{/tmp}, so the reproduction worktree lives in the repository
+(\texttt{.repro/}). The packaging script must not abort when its leak check finds nothing (\texttt{grep} exits 1
+under \texttt{pipefail}).
+
+% ---------------------------------------------------------------------------------------------------------
+\section{Open questions and next experiments}\label{app:open}
+\begin{itemize}
+  \setlength\itemsep{0pt}
+  \item \textbf{Causal dilution test} (2 runs): unscaled $\lambda=0.05$ with penalty-only groups excluded from the
+  loss denominator. Prediction: the $-8$ turn-1 loss disappears.
+  \item \textbf{Large penalty without the turn-3 confound} (2 runs): unscaled $\lambda=0.3$.
+  \item \textbf{Threshold location}: $\lambda\in\{10^{-4}, 10^{-3}\}$ with std scaling; the analysis predicts the
+  effect weakens as $\lambda$ approaches $\epsilon=10^{-4}$.
+  \item \textbf{Scale and domain}: a second task family and a larger model; whether reactive fixing grows or
+  shrinks with capability.
+  \item \textbf{Adoption beyond names}: an edit-level judge for misleading feedback, to turn the lower bound into an
+  estimate.
+\end{itemize}

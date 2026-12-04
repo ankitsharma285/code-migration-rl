@@ -1,0 +1,259 @@
+% Two builds from one source (see Makefile):
+%   make anon      -> paper_anon.pdf      anonymous workshop submission (default ICML style)
+%   make preprint  -> paper_preprint.pdf  named technical report (arXiv), with repository links
+\documentclass{article}
+
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\newcommand{\theHalgorithm}{\arabic{algorithm}}
+
+\ifdefined\PREPRINT
+  \usepackage[preprint]{icml2026}
+  \newcommand{\repo}{\url{https://github.com/ankitsharma285/code-migration-rl}}
+\else
+  \usepackage{icml2026}
+  \newcommand{\repo}{[repository link withheld for review]}
+\fi
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage[capitalize,noabbrev]{cleveref}
+
+\newcommand{\pp}{\,pts}
+\newcommand{\ci}[2]{\scriptsize{[#1,\,#2]}}
+
+\icmltitlerunning{Multi-Turn RL Teaches Code Agents to Fix Only Where the Error Points}
+
+\begin{document}
+\setlength{\emergencystretch}{3em}
+
+\twocolumn[
+  \icmltitle{Multi-Turn RL Teaches Code Agents to Fix Only Where the Error Points}
+
+  \begin{icmlauthorlist}
+    \icmlauthor{Ankit Sharma}{ucf}
+  \end{icmlauthorlist}
+  \icmlaffiliation{ucf}{Department of Computer Science, University of Central Florida, Orlando, FL, USA}
+  \icmlcorrespondingauthor{Ankit Sharma}{ankit.sharma285@gmail.com}
+  \icmlkeywords{reinforcement learning, GRPO, code agents, execution feedback, multi-turn}
+  \vskip 0.3in
+]
+
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Code agents trained with reinforcement learning (RL) over several turns of execution feedback score well
+after their last turn, but what happens to their \emph{first} attempt? We train Qwen2.5-Coder-1.5B with GRPO
+to migrate pandas~1.3\,/\,NumPy~1.21 code to pandas~2.2\,/\,NumPy~2, scored by execution on hidden inputs.
+Crediting the final reward to every turn raises the final pass rate but lowers the first attempt by
+19 points relative to single-turn training (60.1\% vs.\ 79.0\%). The lost first attempts leave in place
+removed APIs that the error message in the prompt did not name; with no error in the prompt, the
+multi-turn agent passes 27\% of tasks against 68\% for the single-turn one, and telling it that it has only
+one attempt changes nothing. Trained agents also act on what feedback says: shown another task's error,
+one in five follow-up replies rewrites the code toward that task's fix (1\% by chance). A per-turn reward
+penalty restores the first attempt while keeping the multi-turn gain in final pass rate, and with
+standard GRPO its size does not matter (any $\lambda$ from 0.005 to 0.2). This is a property of advantage
+normalisation: without dividing by the group standard deviation, a large penalty helps, and a small one
+\emph{hurts}.
+\end{abstract}
+
+\section{Introduction}
+
+RL with execution feedback is a standard recipe for code agents: the agent writes code, the code runs, the
+error comes back, and the agent tries again \citep{gehring2024rlef,kumar2024score,ekbote2025murphy}. Training
+usually rewards the outcome after the last turn and evaluates the same way, so a policy can raise its final
+score while getting \emph{worse} at its first attempt, relying on the environment to point at what is
+wrong. Whether that happens, why, and how to prevent it matters for deployment: a first attempt is the only
+attempt when tests are expensive, unavailable or incomplete.
+
+We study this in a setting where every claim can be checked by execution: migrating functions across a
+breaking library upgrade (pandas~2, NumPy~2), with a binary reward for reproducing the legacy behaviour on
+hidden inputs. Our contributions:
+\begin{itemize}
+  \setlength\itemsep{1pt}
+  \item Multi-turn GRPO with the final reward credited to every turn lowers first-attempt pass by
+        19\pp{} (three seeds); sampling eight attempts recovers only half of the gap (\cref{sec:drop}).
+  \item The lost attempts are \emph{reactive}: they fix what the error message names and leave other removed
+        APIs in place. Without the error the multi-turn agent collapses to 27\%; stating the one-attempt
+        budget has no effect (\cref{sec:depend}).
+  \item With a direct test of feedback content, we show trained agents act on what the feedback says,
+        including when it describes a different task (\cref{sec:content}).
+  \item A turn penalty fixes the first attempt at no cost to final pass, and its size does not matter under
+        standard GRPO but does without standard-deviation scaling, where a small penalty hurts
+        (\cref{sec:penalty}). Practitioners combining shaped rewards with unscaled advantages
+        \citep{liu2025drgrpo} should check this.
+\end{itemize}
+\Cref{app:negative} lists hypotheses that failed and claims we corrected during the analysis; the appendix is a
+complete technical report with every run, table and command (\cref{app:repro}).
+
+\section{Setup}\label{sec:setup}
+
+\textbf{Task.} Each task is a Python function written for pandas~1.3\,/\,NumPy~1.21 that crashes, warns or
+changes behaviour on pandas~2.2\,/\,NumPy~2.2. The agent must return a function that runs on the new stack
+with no \texttt{DeprecationWarning} or \texttt{FutureWarning} and returns exactly what the legacy function
+returned, on ten hidden inputs it never sees. The prompt shows the legacy code, two visible input--output
+examples, and the error or warning the legacy code produces on those examples. Tasks cover 24 migration types
+(e.g.\ \texttt{DataFrame.append}, \texttt{np.find\_common\_type}, \texttt{groupby} defaults); we train on
+1{,}762 and evaluate on 200 held-out tasks of the same types, split by near-duplicate cluster
+(\cref{app:env}). Execution runs in a sandbox with an AST check against reward hacking; 13 scripted cheaters
+score zero.
+
+\textbf{Agent and training.} Up to three turns: after a failed attempt the agent sees the error, warnings or
+output diff on the visible examples, never on hidden inputs. We train Qwen2.5-Coder-1.5B-Instruct
+\citep{hui2024qwen25coder} with GRPO \citep{shao2024deepseekmath}: 32 tasks $\times$ 8 rollouts per step,
+150 steps, learning rate $10^{-6}$, KL coefficient 0.02, clip 0.2. The episode's reward (its last attempt,
+scored on hidden inputs) is credited to every turn; environment tokens are masked. A passing episode that
+took $k$ turns earns $1-\lambda(k-1)$; $\lambda=0$ is the plain multi-turn objective. Single-turn GRPO
+trains on one attempt with the same prompt. No prompt ever states the number of attempts.
+
+\textbf{Evaluation.} 8 samples per held-out task on fresh hidden inputs; \emph{turn~1} is the first
+attempt's pass rate and \emph{final} the pass rate after up to three turns. Differences are paired over tasks
+with seeds pooled as per-task means, with 95\% bootstrap intervals over tasks; these do not include
+training-seed variance, so we report per-seed values in \cref{app:results}.
+
+\section{Results}
+
+\subsection{Multi-turn training lowers the first attempt}\label{sec:drop}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\caption{Held-out tasks (200), pass rates in \%. Turn~1 and pass@8 are first attempts with the legacy error in
+the prompt; \emph{final} allows three turns; \emph{no error} is one attempt with the error removed. Seeds:
+base~--, single-turn~2, others~3 (pass@8: seeds 1--2).}
+\label{tab:main}
+\begin{tabular}{lcccc}
+\toprule
+Arm & turn 1 & pass@8 & final & no error \\
+\midrule
+Base model             & \phantom{0}9.4 & 22.5 & 17.6 & \phantom{0}1.9 \\
+Single-turn GRPO       & 79.0 & 82.5 & 81.8 & 67.9 \\
+Multi-turn GRPO        & 60.1 & 71.2 & \textbf{84.1} & 27.1 \\
+\quad + turn penalty 0.1 & \textbf{78.9} & \textbf{83.0} & 83.9 & 66.6 \\
+\bottomrule
+\end{tabular}
+\vskip -0.1in
+\end{table}
+
+Multi-turn GRPO reaches the highest final pass rate but its first attempt falls 18.9\pp{} below single-turn
+training \ci{$-23.5$}{$-14.3$} (\cref{tab:main}). The drop is not a sampling artefact: turn-1 pass@8 is still
+11.2\pp{} lower \ci{$-15.2$}{$-7.5$}. The multi-turn agent gains 24\pp{} from its later turns; single-turn
+GRPO gains 2.7.
+
+\textbf{What the lost attempts miss.} We classify every failing first attempt. The gap is mostly crashes on
+removed APIs that the agent left in the code: 13.8\% of the multi-turn agent's first attempts vs.\ 1.3\% for
+single-turn (seeds 1--2), accounting for about 12.5 of the 20.4-point gap. New mistakes (an attribute the
+legacy code never used) are rare (0.1\%). Of the 441 removed names the multi-turn agent left in place, 414
+(94\%) were \emph{not} in the error message shown in the prompt (e.g.\ \texttt{ptp}, \texttt{append},
+\texttt{find\_common\_type}): the agent fixes what the error names and defers the rest to feedback it
+expects to receive.
+
+\subsection{Dependence on the error message}\label{sec:depend}
+
+\textbf{No error in the prompt.} Every training prompt included the legacy code's error, so all trained agents
+lose some accuracy when it is removed (single-turn: $-11$\pp). The multi-turn agent loses three times as
+much, falling to 27.1\% (seeds: 21.8, 25.6, 33.9) against 67.9\% for single-turn and 66.6\% with the turn
+penalty (\cref{tab:main}). It does not copy the legacy code (1.0\% unchanged); it edits less (median
+similarity to the legacy code 0.67 vs.\ 0.53) and leaves removed APIs in 26.2\% of attempts vs.\ 1.6\%.
+Sampling does not rescue it (pass@8 36.5\% vs.\ 72.8\%).
+
+\textbf{Telling the agent it has one attempt.} Appending ``\emph{You get exactly one attempt: your reply is
+final\ldots}'' changes the multi-turn agent's first attempt by $+0.3$\pp{} \ci{$-1.1$}{$+1.7$}, with the same
+failure mix and the same left-over APIs in the same order. Our hypothesis, fixed before running, that the drop is
+\emph{elicitable} is rejected; at 1.5B we cannot tell an ignored instruction from an ineffective one.
+
+\subsection{Agents act on what feedback says}\label{sec:content}
+
+Real feedback beats a placebo (``\emph{Your code did not pass the checks}'') by 10.1\pp{}
+\ci{$+6.8$}{$+13.6$} in final pass for the multi-turn agent. To test whether agents follow feedback
+\emph{content}, we replace each follow-up message with the real legacy-code error of a different task whose
+migration types do not overlap. This \emph{mismatched} feedback is worse than the placebo by 5.2\pp{}
+\ci{$-6.7$}{$-3.7$} (three seeds).
+
+We then check each follow-up reply directly (\cref{app:content}). A reply \emph{adopts} the other task's
+problem if it introduces a name from that task's error or from that task's usual fix (e.g.\
+\texttt{result\_type} after a \texttt{find\_common\_type} error), excluding anything that belongs to its own
+task. Comments and strings are ignored, and we validated the detector on planted data. Under mismatched
+feedback 20.4\% of the multi-turn agent's follow-ups adopt the other task's problem vs.\ 1.0\% under the
+placebo ($+17.8$\pp{} \ci{$+15.0$}{$+20.7$}); the real error is fixed less often ($-20.4$\pp) and the code is
+resubmitted unchanged more often (45\% vs.\ 26\%). The penalty-trained agent is steered just as much
+($+19.4$\pp) but loses little final pass, because its few remaining failures rarely pass on later turns
+anyway (placebo follow-up pass 4.9\%).
+
+\subsection{The turn penalty and advantage normalisation}\label{sec:penalty}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/lambda_sweep.pdf}
+\vskip -0.1in
+\caption{Pass rates against the turn penalty $\lambda$ (faint dots: training seeds). \textbf{Left:} standard
+GRPO. Any $\lambda\ge0.005$ restores the first attempt (orange) to single-turn level (dashed) while final pass
+(blue) stays above it. \textbf{Right:} advantages mean-centred but not divided by the group standard deviation.
+The effect now depends on $\lambda$: 0.5 recovers most of turn~1; 0.05 is worse than no penalty.}
+\label{fig:sweep}
+\vskip -0.1in
+\end{figure*}
+
+With standard GRPO, every penalty from 0.005 to 0.2 gives the same result (\cref{fig:sweep}, left): first
+attempts match single-turn training (e.g.\ $\lambda=0.1$: $-0.1$\pp{} \ci{$-1.2$}{$+1.0$}), final pass stays
+2\pp{} above it ($+2.2$ \ci{$+0.8$}{$+3.8$}), and error dependence returns close to single-turn level
+(1--3\pp{} below it). Penalised
+agents still use feedback (+5\pp{} from later turns, twice single-turn's gain).
+
+\textbf{Why the size does not matter.} Late in training 87\% of rollouts pass, and with $\lambda=0$ a group whose
+8 rollouts all pass has identical rewards and contributes no gradient: only 7\% of groups carry any signal
+in the last 50 steps. With $\lambda>0$, an all-pass group whose passes took different numbers of turns has
+rewards $\{1, 1-\lambda, \ldots\}$, and dividing by the group standard deviation scales its advantages to
+$\approx\pm1$ for any $\lambda\gg10^{-4}$ (the $\epsilon$ in the denominator). These groups make up
+16--18\% of all groups in steps 51--100, exactly when the turn-1 curves of penalised and unpenalised runs
+separate.
+
+\textbf{Without standard-deviation scaling.} If advantages are only mean-centred, as some GRPO variants
+recommend \citep{liu2025drgrpo}, the same groups carry advantages of $\pm\lambda/2$. The prediction is a
+dose--response, which we find (\cref{fig:sweep}, right): $\lambda=0.5$ raises turn~1 by 22.5\pp{}
+\ci{$+18.2$}{$+26.9$} over the unscaled $\lambda=0$ baseline. But $\lambda=0.05$ \emph{lowers} it by 8.2\pp{}
+\ci{$-10.4$}{$-6.0$} and lowers final pass by 2.5. Training logs are consistent with dilution: our loss is a
+token mean over groups with any reward variance, so the penalty-only groups (half of the trained groups late in
+training at $\lambda=0.05$) add tokens and KL terms but almost no advantage; training pass rises more slowly and
+the policy stays closer to the reference. This is correlational (\cref{app:penalty}). Two caveats: at
+$\lambda=0.5$ a pass on turn~3 earns the same reward as a failure, and removing standard-deviation scaling
+also lowers the unpenalised baseline (46.3\% vs.\ 60.1\%), so we compare only within each normalisation.
+
+\section{Related work}
+
+RLEF \citep{gehring2024rlef} trains code agents end-to-end on execution feedback and notes that random feedback
+hurts at inference; we quantify this with placebo and mismatched controls and a direct test of content
+following. SCoRe \citep{kumar2024score} reports the opposite failure, a second turn that barely edits the
+first. MURPHY \citep{ekbote2025murphy} extends GRPO to multi-turn code generation with retrospective credit;
+its simplest multi-turn variant lowers first-attempt pass on some benchmarks (e.g.\ HumanEval with
+Qwen3-1.7B). $\mu$Code \citep{jain2025mucode} avoids multi-step RL with
+single-step rewards, and TaPR \citep{liu2026tapr} rewards per-turn test improvement and argues for evaluating
+first attempts and repair separately; we show why that separation matters and what drives the first-attempt
+loss. \citet{liu2025drgrpo} analyse biases from GRPO's normalisations; our results add that the choice also
+changes how reward shaping behaves.
+
+\section{Limitations and conclusion}
+
+One task family, one 1.5B model, and two or three training seeds per arm; the per-task bootstrap omits seed
+variance. The dilution account is supported by logs, not by an intervention, and our largest unscaled
+penalty also removes credit for third-turn fixes. The content test detects only edits that use recognisable
+names, so it undercounts. Within these limits the picture is consistent: crediting the final reward to every
+turn teaches the agent to fix only what the error points at, a tiny turn penalty prevents it under standard
+GRPO, and whether a shaping penalty helps depends on how advantages are normalised. Code, every run record
+and a frozen results bundle: \repo.
+
+\bibliography{refs}
+\bibliographystyle{icml2026}
+
+\newpage
+\appendix
+\onecolumn
+\input{appendix}
+
+\end{document}
