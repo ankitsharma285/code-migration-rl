@@ -4,3 +4,9 @@ results/
 __pycache__/
 *.pyc
 .repro/
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/paper_*.pdf
